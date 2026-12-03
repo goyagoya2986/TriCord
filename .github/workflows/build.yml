@@ -36,36 +36,88 @@ jobs:
           set -e
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
-          PKGS="git curl ca-certificates unzip zip build-essential cmake pkg-config"
+          PKGS="git curl ca-certificates unzip zip build-essential cmake pkg-config patch xz-utils bzip2"
           if [ "${{ inputs.create_release }}" = "true" ]; then
             PKGS="$PKGS qrencode"
           fi
           apt-get install -y --no-install-recommends $PKGS
 
-      - name: Cache 3DS libraries (devkitPro pacman)
+      - name: Cache 3DS libraries (devkitPro portlibs)
         id: cache-dkp
         uses: actions/cache@v4
         with:
-          path: /var/cache/pacman/pkg
-          key: dkp-pacman-3ds-v2-${{ hashFiles('**/Makefile', '**/CMakeLists.txt') }}
+          path: /opt/devkitpro/portlibs/3ds
+          key: dkp-portlibs-3ds-v3-${{ hashFiles('**/Makefile', '**/CMakeLists.txt') }}
           restore-keys: |
-            dkp-pacman-3ds-v2-
+            dkp-portlibs-3ds-v3-
 
       - name: Install the 3DS libraries
         run: |
           set -e
-          rm -f /var/lib/pacman/db.lck
-          PKGS="3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib"
-          if dkp-pacman -Qi $PKGS >/dev/null 2>&1; then
-            echo "All required 3DS packages are already installed."
-          else
-            for conf in /etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.conf; do
-              if [ -f "$conf" ] && ! grep -q '^XferCommand' "$conf"; then
-                sed -i '/^\[options\]/a XferCommand = /usr/bin/curl -L -C - -f -A "Mozilla/5.0" -o %o %u' "$conf"
-              fi
-            done
-            dkp-pacman -Syu --noconfirm --needed $PKGS
+          PORTLIBS="/opt/devkitpro/portlibs/3ds"
+          if [ -f "$PORTLIBS/lib/libz.a" ] && [ -f "$PORTLIBS/lib/libmbedtls.a" ] && [ -f "$PORTLIBS/lib/libcurl.a" ]; then
+            echo "All required 3DS libraries are already present."
+            exit 0
           fi
+
+          rm -f /var/lib/pacman/db.lck
+          for conf in /etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.conf; do
+            if [ -f "$conf" ] && ! grep -q '^XferCommand' "$conf"; then
+              sed -i '/^\[options\]/a XferCommand = /usr/bin/curl -L -C - -f -A "dkp-pacman" -o %o %u' "$conf"
+            fi
+          done
+
+          if dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib; then
+            echo "Installed 3DS libraries via dkp-pacman."
+            exit 0
+          fi
+
+          echo "dkp-pacman failed (e.g. 403 from pkg.devkitpro.org). Building portlibs from devkitPro/pacman-packages..."
+          git clone --depth=1 https://github.com/devkitPro/pacman-packages.git /tmp/dkp-pkgs
+
+          build_pkgbuild() {
+            local pkg_dir="/tmp/dkp-pkgs/$1"
+            local work_dir="/tmp/work-$(basename "$1")"
+            local pkg_out="/tmp/out-$(basename "$1")"
+            rm -rf "$work_dir" "$pkg_out"
+            mkdir -p "$work_dir" "$pkg_out"
+            cp -a "$pkg_dir"/. "$work_dir"/
+            (
+              cd "$work_dir"
+              export srcdir="$work_dir"
+              export pkgdir="$pkg_out"
+              unset -f prepare build package 2>/dev/null || true
+              source ./PKGBUILD
+              for src in "${source[@]}"; do
+                local url="${src#*::}"
+                local fname="${src%%::*}"
+                if [[ "$src" != *"::"* ]]; then
+                  fname="$(basename "$url")"
+                fi
+                if [[ "$url" == http://* || "$url" == https://* || "$url" == ftp://* ]]; then
+                  curl -fsSL -L -o "$fname" "$url"
+                  case "$fname" in
+                    *.tar.gz|*.tgz) tar -xzf "$fname" ;;
+                    *.tar.xz|*.txz) tar -xJf "$fname" ;;
+                    *.tar.bz2|*.tbz2) tar -xjf "$fname" ;;
+                    *.zip) unzip -q -o "$fname" ;;
+                  esac
+                fi
+              done
+              if declare -f prepare >/dev/null; then
+                (cd "$srcdir" && prepare)
+              fi
+              (cd "$srcdir" && build)
+              (cd "$srcdir" && package)
+            )
+            cp -a "$pkg_out"/* /
+            rm -rf "$work_dir" "$pkg_out"
+          }
+
+          build_pkgbuild 3ds/zlib
+          build_pkgbuild 3ds/mbedtls
+          build_pkgbuild 3ds/curl
+          rm -rf /tmp/dkp-pkgs
 
       - name: Cache makerom
         id: cache-makerom
