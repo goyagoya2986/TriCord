@@ -55,7 +55,17 @@ jobs:
         run: |
           set -e
           rm -f /var/lib/pacman/db.lck
-          dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib
+          PKGS="3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib"
+          if dkp-pacman -Qi $PKGS >/dev/null 2>&1; then
+            echo "All required 3DS packages are already installed."
+          else
+            for conf in /etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.conf; do
+              if [ -f "$conf" ] && ! grep -q '^XferCommand' "$conf"; then
+                sed -i '/^\[options\]/a XferCommand = /usr/bin/curl -L -C - -f -A "Mozilla/5.0" -o %o %u' "$conf"
+              fi
+            done
+            dkp-pacman -Syu --noconfirm --needed $PKGS
+          fi
 
       - name: Cache makerom
         id: cache-makerom
