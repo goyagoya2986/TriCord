@@ -6,12 +6,18 @@
 #include "discord/voice_client.h"
 #include "log.h"
 #include "ui/emoji_manager.h"
+#include "ui/file_picker_screen.h"
+#include "ui/forward_request.h"
+#include "ui/status_dot.h"
+#include "ui/upload_tracker.h"
 #include "ui/image_manager.h"
 #include "ui/voice_controls.h"
 #include "ui/voice_popup.h"
 #include "ui/markdown_renderer.h"
 #include "ui/screen_manager.h"
+#include "utils/file_utils.h"
 #include "utils/message_utils.h"
+#include "utils/voice_message_player.h"
 #include "utils/redraw.h"
 #include "utils/utf8_utils.h"
 #include <3ds.h>
@@ -98,6 +104,18 @@ float bottomButtonY() {
 }
 
 bool pollEnded(const Discord::Poll &poll);
+
+// The URL of the first audio attachment, which is how Discord sends a voice message ("" if there is none).
+std::string voiceAttachmentUrl(const Discord::Message &msg) {
+	for (const auto &attach : msg.attachments) {
+		const bool audioType = attach.content_type.rfind("audio/", 0) == 0;
+		const bool oggName = attach.filename.size() >= 4 && attach.filename.compare(attach.filename.size() - 4, 4, ".ogg") == 0;
+		if (audioType || oggName) {
+			return attach.url;
+		}
+	}
+	return "";
+}
 
 static std::unordered_map<std::string, std::string> channelDrafts;
 
@@ -317,6 +335,14 @@ MessageScreen::MessageScreen(const std::string &channelId, const std::string &ch
       bottomMode(BottomScreenMode::TOPIC) {
 	emojiPicker = std::make_unique<EmojiPicker>();
 	emojiPicker->setOnEmojiSelected([this](const std::string &name) {
+		if (emojiSendMode) {
+			emojiSendMode = false;
+			bottomMode = BottomScreenMode::TOPIC;
+			if (!name.empty()) {
+				sendTextMessage(name);
+			}
+			return;
+		}
 		if (selectedIndex < 0 || selectedIndex >= (int)messages.size()) {
 			return;
 		}
@@ -331,7 +357,10 @@ MessageScreen::MessageScreen(const std::string &channelId, const std::string &ch
 		}
 		Discord::DiscordClient::getInstance().addReaction(this->channelId, msg.id, emoji);
 	});
-	emojiPicker->setOnClosed([this]() { bottomMode = BottomScreenMode::TOPIC; });
+	emojiPicker->setOnClosed([this]() {
+		emojiSendMode = false;
+		bottomMode = BottomScreenMode::TOPIC;
+	});
 
 	aliveToken = std::make_shared<bool>(true);
 	Logger::log("MessageScreen initialized for channel: %s", channelName.c_str());
@@ -357,6 +386,13 @@ MessageScreen::~MessageScreen() {
 }
 
 void MessageScreen::onEnter() {
+	Utils::VoiceMessagePlayer::getInstance().stop();
+	{
+		std::string pickedPath;
+		if (FilePickerScreen::takeSelection(pickedPath)) {
+			pendingImagePath = pickedPath;
+		}
+	}
 	isLoading = true;
 	newMessageCount = 0;
 
@@ -587,6 +623,51 @@ void MessageScreen::update() {
 	u32 kHeld = hidKeysHeld();
 	u32 kUp = hidKeysUp();
 
+	if (kDown & KEY_R) {
+		imagePickerKeyBlocked = (kHeld & KEY_L) != 0;
+	} else if ((kHeld & KEY_R) && (kDown & KEY_L)) {
+		imagePickerKeyBlocked = true;
+	}
+	if (kDown & KEY_L) {
+		imageViewerKeyBlocked = (kHeld & KEY_R) != 0;
+	} else if ((kHeld & KEY_L) && (kDown & KEY_R)) {
+		imageViewerKeyBlocked = true;
+	}
+
+	{
+		const std::string voiceError = Utils::VoiceMessagePlayer::getInstance().takeError();
+		if (!voiceError.empty()) {
+			ScreenManager::getInstance().showToast(TR(voiceError));
+		}
+	}
+
+	if (!isLoading) {
+		if (!uploadsRestored) {
+			uploadsRestored = true;
+			restoreUploads();
+		}
+		if (!restoredUploadNonces.empty()) {
+			dropFinishedUploads();
+		}
+	}
+
+	if (!pendingImagePath.empty() && !isLoading) {
+		std::string path = std::move(pendingImagePath);
+		pendingImagePath.clear();
+		sendPickedImage(path);
+	}
+
+	// While an image is shown full screen, it takes every key.
+	if (imageViewerOpen) {
+		handleImageViewerKeys(kDown);
+		return;
+	}
+
+	if (expressionPicker.isOpen()) {
+		expressionPicker.update(kDown, kHeld);
+		return;
+	}
+
 	if (VoicePopup::getInstance().isOpen()) {
 		if (VoicePopup::getInstance().handleKeys(kDown)) {
 			return;
@@ -621,7 +702,8 @@ void MessageScreen::update() {
 			bool handled = false;
 			if (!isMenuOpen && !isLoading) {
 				float reactBtnX = isScrollBtnVisible ? (btnX - btnW - 8.0f) : btnX;
-				float callBtnX = reactBtnX - btnW - 8.0f;
+				float callBtnX = reactBtnX;
+				float callBtnY = btnY - btnH - 8.0f;
 
 				auto isTouched = [&](float x, float y, float w, float h) {
 					return touch.px >= x && touch.px <= x + w && touch.py >= y && touch.py <= y + h;
@@ -635,7 +717,7 @@ void MessageScreen::update() {
 						bottomMode = BottomScreenMode::EMOJI_PICKER;
 					}
 					handled = true;
-				} else if (isCallableChannel() && !isCallActive() && isTouched(callBtnX, btnY, btnW, btnH)) {
+				} else if (isCallableChannel() && !isCallActive() && isTouched(callBtnX, callBtnY, btnW, btnH)) {
 					startCall();
 					handled = true;
 				}
@@ -769,6 +851,55 @@ void MessageScreen::update() {
 
 			std::string action = menuActions[menuIndex];
 			isMenuOpen = false;
+
+			if (action == "Expressions") {
+				openExpressionPicker();
+				return;
+			}
+
+			if (action == "SendEmoji") {
+				if (!Discord::DiscordClient::getInstance().canSendMessage(channelId)) {
+					ScreenManager::getInstance().showToast(TR("message.no_permission"));
+				} else {
+					emojiSendMode = true;
+					bottomMode = BottomScreenMode::EMOJI_PICKER;
+				}
+				return;
+			}
+
+			if (action == "ViewImage") {
+				openImageViewer();
+				return;
+			}
+
+			if (action == "SaveFiles") {
+				if (selectedIndex >= 0 && selectedIndex < (int)messages.size()) {
+					saveAttachments(messages[selectedIndex].attachments);
+				}
+				return;
+			}
+
+			if (action == "Forward") {
+				if (selectedIndex >= 0 && selectedIndex < (int)messages.size()) {
+					ForwardRequest::begin(channelId, messages[selectedIndex].id);
+					ScreenManager::getInstance().pushScreen(ScreenType::GUILD_LIST);
+				}
+				return;
+			}
+
+			if (action == "PlayVoice") {
+				auto &player = Utils::VoiceMessagePlayer::getInstance();
+				if (player.isActive()) {
+					player.stop();
+				} else if (selectedIndex >= 0 && selectedIndex < (int)messages.size()) {
+					const std::string url = voiceAttachmentUrl(messages[selectedIndex]);
+					if (!url.empty()) {
+						player.play(url);
+						ScreenManager::getInstance().showToast(TR("message.voice_loading"));
+					}
+				}
+				return;
+			}
 
 			if (action == "ToggleSpoiler") {
 				if (selectedIndex >= 0 && selectedIndex < (int)messages.size()) {
@@ -1070,6 +1201,18 @@ void MessageScreen::update() {
 		if (kDown & KEY_Y) {
 			updateLock.unlock();
 			openKeyboard();
+			updateLock.lock();
+		}
+
+		// L views the selected message's image full screen. It acts on release, like R, so L+R does not trigger it.
+		if ((kUp & KEY_L) && !imageViewerKeyBlocked && !isForumView) {
+			openImageViewer();
+		}
+
+		// R opens the image picker. It acts on release so that L+R, the debug log shortcut, does not trigger it.
+		if ((kUp & KEY_R) && !imagePickerKeyBlocked && !isForumView) {
+			updateLock.unlock();
+			openImagePicker();
 			updateLock.lock();
 		}
 
@@ -2960,6 +3103,15 @@ void MessageScreen::renderTop(C3D_RenderTarget *target) {
 	C2D_TargetClear(target, ScreenManager::colorBackground());
 	C2D_SceneBegin(target);
 
+	if (imageViewerOpen) {
+		drawImageViewerTop();
+		return;
+	}
+	if (expressionPicker.isOpen()) {
+		expressionPicker.renderTop();
+		return;
+	}
+
 	const float SCREEN_HEIGHT = 240.0f;
 
 	if (isLoading) {
@@ -3138,6 +3290,15 @@ void MessageScreen::renderTop(C3D_RenderTarget *target) {
 void MessageScreen::renderBottom(C3D_RenderTarget *target) {
 	C2D_DrawRectSolid(0, 0, 0.0f, 320, 240, ScreenManager::colorBackgroundDark());
 
+	if (imageViewerOpen) {
+		drawImageViewerBottom();
+		return;
+	}
+	if (expressionPicker.isOpen()) {
+		expressionPicker.renderBottom();
+		return;
+	}
+
 	if (bottomMode == BottomScreenMode::EMOJI_PICKER) {
 		std::lock_guard<std::recursive_mutex> lock(messageMutex);
 		const Discord::Message *activeMsg = nullptr;
@@ -3202,6 +3363,24 @@ void MessageScreen::renderBottom(C3D_RenderTarget *target) {
 
 	drawRichText(headerX, 10.0f, 0.5f, 0.55f, 0.55f, ScreenManager::colorText(), truncatedChannelName);
 
+	// In a direct message with a friend, show whether they are online.
+	if (channelType == 1 && !dmRecipientId.empty()) {
+		const Discord::UserStatus friendStatus = Discord::DiscordClient::getInstance().getFriendStatus(dmRecipientId);
+		if (friendStatus != Discord::UserStatus::UNKNOWN) {
+			if (icon) {
+				drawStatusDot(35.0f + 16.0f - 3.0f, 10.0f + 16.0f - 3.0f, 0.53f, friendStatus,
+				              ScreenManager::colorBackgroundDark());
+			}
+			// Write it out too, but only if it fits to the right of the name.
+			const std::string label = statusText(friendStatus);
+			const float labelWidth = measureText(label, 0.4f, 0.4f);
+			const float nameWidth = measureText(channelName, 0.55f, 0.55f);
+			if (headerX + nameWidth + labelWidth + 16.0f <= 310.0f) {
+				drawText(310.0f - labelWidth, 13.0f, 0.5f, 0.4f, 0.4f, statusColor(friendStatus), label);
+			}
+		}
+	}
+
 	C2D_DrawRectSolid(10, 32, 0.5f, 320 - 20, 1, ScreenManager::colorSeparator());
 
 	std::vector<Discord::VoiceParticipant> participants = callParticipants();
@@ -3242,26 +3421,71 @@ void MessageScreen::renderBottom(C3D_RenderTarget *target) {
 	bool canSend = canSendCached;
 
 	int hintsKey = (isMenuOpen ? 1 : 0) | (pollMode ? 2 : 0) | (isForumView ? 4 : 0) | (canSend ? 8 : 0) |
-	               (componentMode ? 16 : 0) | (modalOpen ? 32 : 0) | (picker.open ? 64 : 0);
+	               (componentMode ? 16 : 0) | (modalOpen ? 32 : 0) | (picker.open ? 64 : 0) |
+	               (selectedHasImage() ? 128 : 0);
 	if (hintsKey != cachedHintsKey) {
 		cachedHintsKey = hintsKey;
-		std::string hints = "\uE079\uE07A: " + TR("common.navigate") + "  ";
+		std::vector<std::string> parts;
+		parts.push_back("\uE079\uE07A: " + TR("common.navigate"));
 		if (isMenuOpen || componentMode || modalOpen || picker.open) {
-			hints += "\uE000: " + TR("common.select") + "  \uE001: " + TR("common.close");
+			parts.push_back("\uE000: " + TR("common.select"));
+			parts.push_back("\uE001: " + TR("common.close"));
 		} else if (pollMode) {
-			hints += "\uE000: " + TR("poll.vote") + "  \uE001: " + TR("common.close");
+			parts.push_back("\uE000: " + TR("poll.vote"));
+			parts.push_back("\uE001: " + TR("common.close"));
 		} else if (isForumView) {
-			hints += "\uE000: " + TR("common.open") + "  \uE001: " + TR("common.back");
+			parts.push_back("\uE000: " + TR("common.open"));
+			parts.push_back("\uE001: " + TR("common.back"));
 		} else {
 			if (canSend) {
-				hints += "\uE003: " + TR("common.type") + "  ";
+				parts.push_back("\uE003: " + TR("common.type"));
+				parts.push_back("\uE005: " + TR("picker.hint"));
 			}
-			hints += "\uE002: " + TR("common.menu") + "  \uE001: " + TR("common.back");
+			if (hintsKey & 128) {
+				parts.push_back("\uE004: " + TR("message.hint_view"));
+			}
+			parts.push_back("\uE002: " + TR("common.menu"));
+			parts.push_back("\uE001: " + TR("common.back"));
 		}
-		cachedHints = hints;
+
+		// The buttons on the right take the last 50 pixels, so start a new line before the text reaches them.
+		const float maxWidth = 320.0f - 10.0f - 50.0f;
+		std::string hints;
+		std::string line;
+		for (const std::string &part : parts) {
+			const std::string candidate = line.empty() ? part : line + "  " + part;
+			if (!line.empty() && measureText(candidate, 0.4f, 0.4f) > maxWidth) {
+				hints += line + "\n";
+				line = part;
+			} else {
+				line = candidate;
+			}
+		}
+		cachedHints = hints + line;
 	}
 
-	drawText(10.0f, BOTTOM_SCREEN_HEIGHT - 25.0f, 0.5f, 0.4f, 0.4f, ScreenManager::colorTextMuted(), cachedHints);
+	// Draw the hint lines from the bottom up, and keep the typing notice above them.
+	int hintLineCount = 1;
+	for (char c : cachedHints) {
+		if (c == '\n') {
+			hintLineCount++;
+		}
+	}
+	{
+		const float lineHeight = 12.0f;
+		float lineY = BOTTOM_SCREEN_HEIGHT - 25.0f - (hintLineCount - 1) * lineHeight;
+		size_t start = 0;
+		while (start <= cachedHints.size()) {
+			size_t end = cachedHints.find('\n', start);
+			if (end == std::string::npos) {
+				end = cachedHints.size();
+			}
+			drawText(10.0f, lineY, 0.5f, 0.4f, 0.4f, ScreenManager::colorTextMuted(),
+			         cachedHints.substr(start, end - start));
+			lineY += lineHeight;
+			start = end + 1;
+		}
+	}
 
 	auto typingUsers = Discord::DiscordClient::getInstance().getTypingUsers(channelId);
 	if (!typingUsers.empty()) {
@@ -3280,7 +3504,8 @@ void MessageScreen::renderBottom(C3D_RenderTarget *target) {
 			typingText = TR("common.several_users_typing");
 		}
 
-		drawText(10.0f, BOTTOM_SCREEN_HEIGHT - 37.0f, 0.5f, 0.4f, 0.4f, ScreenManager::colorSelection(), typingText);
+		drawText(10.0f, BOTTOM_SCREEN_HEIGHT - 37.0f - (hintLineCount - 1) * 12.0f, 0.5f, 0.4f, 0.4f,
+		         ScreenManager::colorSelection(), typingText);
 	}
 
 	const float SCREEN_HEIGHT = 240.0f;
@@ -3394,6 +3619,352 @@ void MessageScreen::openKeyboard() {
 	}
 }
 
+void MessageScreen::openImagePicker() {
+	if (!Discord::DiscordClient::getInstance().canSendMessage(channelId)) {
+		ScreenManager::getInstance().showToast(TR("message.no_permission"));
+		return;
+	}
+	ScreenManager::getInstance().pushScreen(ScreenType::FILE_PICKER);
+}
+
+void MessageScreen::sendPickedImage(const std::string &path) {
+	auto &client = Discord::DiscordClient::getInstance();
+	if (!client.canSendMessage(channelId)) {
+		ScreenManager::getInstance().showToast(TR("message.no_permission"));
+		return;
+	}
+
+	const std::string fileName = Utils::File::baseName(path);
+	Discord::Message optimisticMsg =
+	    createOptimisticMessage(Core::I18n::format(TR("message.uploading_image"), fileName));
+	{
+		std::lock_guard<std::recursive_mutex> lock(messageMutex);
+		this->messages.push_back(optimisticMsg);
+		rebuildLayoutCache();
+		scrollToBottom();
+	}
+
+	// The upload keeps going if this screen is left, so record it where a later screen can find it.
+	UploadTracker::add({optimisticMsg.nonce, channelId, fileName});
+
+	client.sendFile(
+	    channelId, path, "", "",
+	    [this, token = aliveToken, pendingId = optimisticMsg.id, nonce = optimisticMsg.nonce,
+	     fileName](const Discord::Message &sentMsg, bool success, int errorCode) {
+		    UploadTracker::remove(nonce);
+		    const bool screenOpen = *token;
+		    if (screenOpen) {
+			    this->handleMessageSendResult(pendingId, sentMsg, success, errorCode);
+		    }
+		    // Say how it ended even when the person has left the channel, or the result would go unseen.
+		    if (!success) {
+			    ScreenManager::getInstance().showToast(
+			        TR(errorCode == 413 ? "message.file_too_large" : "message.image_failed"));
+		    } else if (!screenOpen) {
+			    ScreenManager::getInstance().showToast(
+			        Core::I18n::format(TR("message.upload_done"), fileName));
+		    }
+	    },
+	    optimisticMsg.nonce);
+}
+
+void MessageScreen::openExpressionPicker() {
+	if (!Discord::DiscordClient::getInstance().canSendMessage(channelId)) {
+		ScreenManager::getInstance().showToast(TR("message.no_permission"));
+		return;
+	}
+
+	// An emoji picked with X becomes a reaction to the message that was selected when the picker opened.
+	std::string targetId;
+	if (selectedIndex >= 0 && selectedIndex < (int)messages.size() && messages[selectedIndex].id.substr(0, 8) != "pending_") {
+		targetId = messages[selectedIndex].id;
+	}
+
+	ExpressionPicker::Actions actions;
+	actions.sendText = [this](const std::string &content) { sendTextMessage(content); };
+	actions.sendSticker = [this](const Discord::Sticker &sticker) { sendStickerMessage(sticker); };
+	actions.react = [this, targetId](const Discord::Emoji &emoji) { toggleReaction(targetId, emoji); };
+	expressionPicker.open(guildId, !targetId.empty(), actions);
+}
+
+void MessageScreen::toggleReaction(const std::string &messageId, const Discord::Emoji &emoji) {
+	for (const auto &msg : messages) {
+		if (msg.id != messageId) {
+			continue;
+		}
+		for (const auto &r : msg.reactions) {
+			if (r.me && r.emoji.matches(emoji)) {
+				Discord::DiscordClient::getInstance().removeReaction(channelId, msg.id, r.emoji);
+				return;
+			}
+		}
+		Discord::DiscordClient::getInstance().addReaction(channelId, msg.id, emoji);
+		return;
+	}
+}
+
+// Sends `content` as an ordinary message, shown at once as a pending message like text typed on the keyboard.
+void MessageScreen::sendTextMessage(const std::string &content) {
+	auto &client = Discord::DiscordClient::getInstance();
+	Discord::Message optimisticMsg = createOptimisticMessage(content);
+	{
+		std::lock_guard<std::recursive_mutex> lock(messageMutex);
+		this->messages.push_back(optimisticMsg);
+		rebuildLayoutCache();
+		scrollToBottom();
+	}
+	client.sendMessage(
+	    channelId, content,
+	    [this, token = aliveToken, pendingId = optimisticMsg.id](const Discord::Message &sentMsg, bool success,
+	                                                             int errorCode) {
+		    if (*token) {
+			    this->handleMessageSendResult(pendingId, sentMsg, success, errorCode);
+		    }
+	    },
+	    optimisticMsg.nonce);
+}
+
+void MessageScreen::sendStickerMessage(const Discord::Sticker &sticker) {
+	auto &client = Discord::DiscordClient::getInstance();
+	Discord::Message optimisticMsg =
+	    createOptimisticMessage(Core::I18n::format(TR("message.sending_sticker"), sticker.name));
+	{
+		std::lock_guard<std::recursive_mutex> lock(messageMutex);
+		this->messages.push_back(optimisticMsg);
+		rebuildLayoutCache();
+		scrollToBottom();
+	}
+	client.sendSticker(
+	    channelId, sticker.id,
+	    [this, token = aliveToken, pendingId = optimisticMsg.id](const Discord::Message &sentMsg, bool success,
+	                                                             int errorCode) {
+		    if (*token) {
+			    this->handleMessageSendResult(pendingId, sentMsg, success, errorCode);
+		    }
+		    // Discord refuses a sticker the account may not use, so say so instead of leaving it unexplained.
+		    if (!success) {
+			    ScreenManager::getInstance().showToast(TR("expression.send_failed"));
+		    }
+	    },
+	    optimisticMsg.nonce);
+}
+
+bool MessageScreen::selectedHasImage() {
+	std::lock_guard<std::recursive_mutex> lock(messageMutex);
+	if (selectedIndex < 0 || selectedIndex >= (int)messages.size() || isForumView) {
+		return false;
+	}
+	const Discord::Message &msg = messages[selectedIndex];
+	if (msg.isEphemeral()) {
+		return false;
+	}
+	for (const auto &attach : msg.attachments) {
+		if (isImageAttachment(attach)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void MessageScreen::openImageViewer() {
+	std::vector<Discord::Attachment> images;
+	{
+		std::lock_guard<std::recursive_mutex> lock(messageMutex);
+		if (selectedIndex < 0 || selectedIndex >= (int)messages.size()) {
+			return;
+		}
+		for (const auto &attach : messages[selectedIndex].attachments) {
+			if (isImageAttachment(attach)) {
+				images.push_back(attach);
+			}
+		}
+	}
+	if (images.empty()) {
+		return;
+	}
+	viewerItems = std::move(images);
+	viewerIndex = 0;
+	imageViewerOpen = true;
+}
+
+void MessageScreen::handleImageViewerKeys(u32 kDown) {
+	if (kDown & KEY_B) {
+		imageViewerOpen = false;
+		viewerItems.clear();
+		return;
+	}
+	if ((kDown & KEY_LEFT) && viewerIndex > 0) {
+		viewerIndex--;
+	}
+	if ((kDown & KEY_RIGHT) && viewerIndex + 1 < (int)viewerItems.size()) {
+		viewerIndex++;
+	}
+	if ((kDown & KEY_A) && viewerIndex >= 0 && viewerIndex < (int)viewerItems.size()) {
+		saveAttachments({viewerItems[viewerIndex]});
+	}
+}
+
+void MessageScreen::drawImageViewerTop() {
+	C2D_DrawRectSolid(0, 0, 0.0f, 400, 240, C2D_Color32(0, 0, 0, 255));
+	if (viewerIndex < 0 || viewerIndex >= (int)viewerItems.size()) {
+		return;
+	}
+
+	const Discord::Attachment &attach = viewerItems[viewerIndex];
+	const ImageManager::ImageInfo info = ImageManager::getInstance().getImageInfo(attachmentUrl(attach));
+
+	if (info.tex && info.originalW > 0 && info.originalH > 0) {
+		// Fit the whole picture to the screen, so a small preview is still easy to see.
+		const float scale = std::min(400.0f / info.originalW, 240.0f / info.originalH);
+		const float w = info.originalW * scale;
+		const float h = info.originalH * scale;
+		const float u = (float)info.originalW / info.tex->width;
+		const float v = (float)info.originalH / info.tex->height;
+		Tex3DS_SubTexture subtex = {(u16)info.originalW, (u16)info.originalH, 0.0f, 1.0f, u, 1.0f - v};
+		const C2D_Image image = {info.tex, &subtex};
+		C2D_DrawImageAt(image, (400.0f - w) / 2.0f, (240.0f - h) / 2.0f, 0.5f, nullptr, scale, scale);
+		if (info.animation) {
+			ImageManager::getInstance().markDrawn(info.animation);
+		}
+	} else if (info.failed) {
+		drawCenteredText(110.0f, 0.5f, 0.5f, 0.5f, ScreenManager::colorError(), TR("message.image_failed"), 400.0f);
+	} else {
+		ImageManager::getInstance().prefetch(attachmentUrl(attach), attach.width, attach.height,
+		                                     Network::RequestPriority::INTERACTIVE);
+		drawCenteredText(110.0f, 0.5f, 0.5f, 0.5f, ScreenManager::colorTextMuted(), TR("common.loading"), 400.0f);
+	}
+}
+
+void MessageScreen::drawImageViewerBottom() {
+	if (viewerIndex < 0 || viewerIndex >= (int)viewerItems.size()) {
+		return;
+	}
+	const Discord::Attachment &attach = viewerItems[viewerIndex];
+
+	// Start to the right of the launcher button in the top left corner.
+	std::string name = attach.filename;
+	while (name.size() > 1 && measureText(name, 0.45f, 0.45f) > 260.0f) {
+		name.pop_back();
+		while (!name.empty() && ((unsigned char)name.back() & 0xC0) == 0x80) {
+			name.pop_back(); // do not leave half of a multi-byte character
+		}
+	}
+	drawText(44.0f, 10.0f, 0.5f, 0.45f, 0.45f, ScreenManager::colorText(), name);
+
+	std::string details;
+	if (attach.width > 0 && attach.height > 0) {
+		details += std::to_string(attach.width) + "x" + std::to_string(attach.height) + "  ";
+	}
+	if (attach.size > 0) {
+		char sizeText[32];
+		if (attach.size >= 1024 * 1024) {
+			snprintf(sizeText, sizeof(sizeText), "%.1f MB", attach.size / (1024.0 * 1024.0));
+		} else {
+			snprintf(sizeText, sizeof(sizeText), "%d KB", (attach.size + 1023) / 1024);
+		}
+		details += sizeText;
+		details += "  ";
+	}
+	if (viewerItems.size() > 1) {
+		details += std::to_string(viewerIndex + 1) + "/" + std::to_string(viewerItems.size());
+	}
+	drawText(44.0f, 34.0f, 0.5f, 0.4f, 0.4f, ScreenManager::colorTextMuted(), details);
+
+	std::string hints = "\uE000: " + TR("viewer.save");
+	if (viewerItems.size() > 1) {
+		hints += "  < >: " + TR("viewer.switch");
+	}
+	hints += "  \uE001: " + TR("common.close");
+	drawText(10.0f, BOTTOM_SCREEN_HEIGHT - 25.0f, 0.5f, 0.4f, 0.4f, ScreenManager::colorTextMuted(), hints);
+}
+
+// Saves attachments to the SD card, writing each file straight to disk as it downloads, so a big video does not
+// have to fit in memory.
+void MessageScreen::saveAttachments(const std::vector<Discord::Attachment> &items) {
+	const std::string dir = Utils::File::saveDirectory();
+	int started = 0;
+	for (const auto &attach : items) {
+		if (attach.url.empty()) {
+			continue;
+		}
+		const std::string name = Utils::File::safeFileName(attach.filename.empty() ? "file" : attach.filename);
+		const std::string path = Utils::File::uniquePath(dir, name);
+
+		// Create the file now, so that a second attachment with the same name picks a different one.
+		FILE *reserve = fopen(path.c_str(), "wb");
+		if (!reserve) {
+			ScreenManager::getInstance().showToast(TR("message.save_failed"));
+			continue;
+		}
+		fclose(reserve);
+
+		started++;
+		const std::string savedName = Utils::File::baseName(path);
+		Network::NetworkManager::getInstance().enqueueDownload(
+		    attach.url, path, Network::RequestPriority::INTERACTIVE, [savedName](Network::HttpResponse &resp) {
+			    ScreenManager::getInstance().showToast(resp.success
+			                                               ? Core::I18n::format(TR("message.save_done"), savedName)
+			                                               : TR("message.save_failed"));
+		    });
+	}
+	if (started > 0) {
+		ScreenManager::getInstance().showToast(TR("message.saving"));
+	}
+}
+
+void MessageScreen::restoreUploads() {
+	for (const UploadTracker::Entry &upload : UploadTracker::inChannel(channelId)) {
+		Discord::Message placeholder =
+		    createOptimisticMessage(Core::I18n::format(TR("message.uploading_image"), upload.fileName));
+		// Keep the original nonce, so the message Discord confirms replaces this placeholder.
+		placeholder.nonce = upload.nonce;
+		placeholder.id = "pending_" + upload.nonce;
+
+		std::lock_guard<std::recursive_mutex> lock(messageMutex);
+		bool present = false;
+		for (const auto &msg : this->messages) {
+			if (msg.nonce == upload.nonce) {
+				present = true;
+				break;
+			}
+		}
+		if (!present) {
+			this->messages.push_back(placeholder);
+			restoredUploadNonces.push_back(upload.nonce);
+		}
+	}
+	if (!restoredUploadNonces.empty()) {
+		std::lock_guard<std::recursive_mutex> lock(messageMutex);
+		rebuildLayoutCache();
+		scrollToBottom();
+	}
+}
+
+// A placeholder whose upload has ended is dropped. If the upload worked, Discord's own copy of the
+// message reaches the screen separately; if it failed, nothing is left to wait for.
+void MessageScreen::dropFinishedUploads() {
+	bool changed = false;
+	for (auto it = restoredUploadNonces.begin(); it != restoredUploadNonces.end();) {
+		if (UploadTracker::contains(*it)) {
+			++it;
+			continue;
+		}
+		std::lock_guard<std::recursive_mutex> lock(messageMutex);
+		for (auto m = this->messages.begin(); m != this->messages.end(); ++m) {
+			if (m->nonce == *it && m->id.substr(0, 8) == "pending_") {
+				this->messages.erase(m);
+				changed = true;
+				break;
+			}
+		}
+		it = restoredUploadNonces.erase(it);
+	}
+	if (changed) {
+		std::lock_guard<std::recursive_mutex> lock(messageMutex);
+		rebuildLayoutCache();
+	}
+}
+
 MessageScreen::KeyboardResult MessageScreen::runKeyboard(const std::string &hint, const std::string &initialText,
                                                          bool multiline, int maxLength,
                                                          const std::string &confirmLabel) {
@@ -3470,6 +4041,23 @@ void MessageScreen::showMessageOptions() {
 		          revealedSpoilers.count(msg.id) ? "message.menu.hide_spoiler" : "message.menu.reveal_spoiler");
 	}
 
+	if (!msg.isEphemeral()) {
+		for (const auto &attach : msg.attachments) {
+			if (isImageAttachment(attach)) {
+				addOption("ViewImage", "message.menu.view_image");
+				break;
+			}
+		}
+		if (!msg.attachments.empty()) {
+			addOption("SaveFiles", "message.menu.save");
+		}
+	}
+
+	if (voiceAttachmentUrl(msg).size()) {
+		addOption("PlayVoice", Utils::VoiceMessagePlayer::getInstance().isActive() ? "message.menu.stop_voice"
+		                                                                            : "message.menu.play_voice");
+	}
+
 	if (msg.isEphemeral()) {
 		addOption("Dismiss", "message.menu.dismiss");
 	} else {
@@ -3482,6 +4070,13 @@ void MessageScreen::showMessageOptions() {
 
 		if (canSend) {
 			addOption("Reply", "message.menu.reply");
+			addOption("Expressions", "message.menu.expressions");
+			addOption("SendEmoji", "message.menu.send_emoji");
+		}
+
+		// A message that is still being sent has no id on Discord's side yet, so it cannot be forwarded.
+		if (msg.id.substr(0, 8) != "pending_") {
+			addOption("Forward", "message.menu.forward");
 		}
 
 		if (isMine && canSend) {
@@ -4325,9 +4920,11 @@ void MessageScreen::renderReactionIcon() {
 		return;
 	}
 
-	float callBtnX = reactBtnX - btnW - 8.0f;
+	// The call button sits above the reaction button.
+	float callBtnX = reactBtnX;
+	float callBtnY = btnY - btnH - 8.0f;
 
-	drawRoundedRect(callBtnX, btnY, 0.54f, btnW, btnH, 8.0f, ScreenManager::colorBackgroundLight());
+	drawRoundedRect(callBtnX, callBtnY, 0.54f, btnW, btnH, 8.0f, ScreenManager::colorBackgroundLight());
 
 	C3D_Tex *callTex = UI::ImageManager::getInstance().getLocalImage("romfs:/discord-icons/phone-call.png");
 	if (callTex) {
@@ -4336,7 +4933,7 @@ void MessageScreen::renderReactionIcon() {
 		C2D_Image img = {callTex, &subtex};
 		C2D_ImageTint tint;
 		C2D_PlainImageTint(&tint, ScreenManager::colorText(), 1.0f);
-		C2D_DrawImageAt(img, callBtnX + (btnW - iconSize) / 2.0f, btnY + (btnH - iconSize) / 2.0f, 0.55f, &tint,
+		C2D_DrawImageAt(img, callBtnX + (btnW - iconSize) / 2.0f, callBtnY + (btnH - iconSize) / 2.0f, 0.55f, &tint,
 		                iconSize / callTex->width, iconSize / callTex->height);
 	}
 }

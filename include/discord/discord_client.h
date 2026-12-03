@@ -188,6 +188,12 @@ class DiscordClient {
 	void setSelectedGuildId(const std::string &id) { selectedGuildId = id; }
 	std::string getSelectedGuildId() const { return selectedGuildId; }
 
+	// Friends' online status. Only friends are tracked: Discord sends their status to us, but not that of
+	// other people, so a status shown for someone else would soon be out of date.
+	bool isFriend(const std::string &userId) const;
+	// ONLINE, IDLE, DND or OFFLINE for a friend, and UNKNOWN for anyone who is not a friend.
+	UserStatus getFriendStatus(const std::string &userId) const;
+
 	void setSelectedChannelId(const std::string &id) { selectedChannelId = id; }
 	std::string getSelectedChannelId() const { return selectedChannelId; }
 
@@ -201,6 +207,22 @@ class DiscordClient {
 	void sendMessageAsync(const std::string &channelId, const std::string &content, SuccessCallback cb);
 	void sendReply(const std::string &channelId, const std::string &content, const std::string &replyId,
 	               SendMessageCallback cb = nullptr, const std::string &nonce = "");
+	// Uploads the image or video at filePath as an attachment. `content` and `replyId` may be empty.
+	// The callback is called with success=false and code 0 if the file cannot be used,
+	// and with code 413 if Discord says the file is too large.
+	void sendFile(const std::string &channelId, const std::string &filePath, const std::string &content,
+	               const std::string &replyId, SendMessageCallback cb = nullptr, const std::string &nonce = "");
+	// Forwards a message to another channel, as Discord's own Forward does. The callback gets the HTTP status.
+	void forwardMessage(const std::string &fromChannelId, const std::string &messageId, const std::string &toChannelId,
+	                    std::function<void(bool success, int statusCode)> cb);
+	// Sends a sticker as a message of its own.
+	void sendSticker(const std::string &channelId, const std::string &stickerId, SendMessageCallback cb = nullptr,
+	                 const std::string &nonce = "");
+	// The custom emoji and stickers of a server, and Discord's standard sticker packs. The callbacks get
+	// success=false if the request failed.
+	void fetchGuildEmojis(const std::string &guildId, std::function<void(bool, std::vector<Emoji>)> cb);
+	void fetchGuildStickers(const std::string &guildId, std::function<void(bool, std::vector<Sticker>)> cb);
+	void fetchStickerPacks(std::function<void(bool, std::vector<StickerPack>)> cb);
 	bool editMessage(const std::string &channelId, const std::string &messageId, const std::string &content);
 	void editMessageAsync(const std::string &channelId, const std::string &messageId, const std::string &content,
 	                      SuccessCallback cb);
@@ -293,6 +315,10 @@ class DiscordClient {
 	};
 
 	struct ReadyData;
+	// A separate lock from clientMutex, since the screens read this while they draw.
+	mutable std::mutex presenceMutex;
+	std::set<std::string> friendIds;
+	std::map<std::string, UserStatus> friendStatuses;
 	struct GuildLoad;
 
 	void enqueueGatewayMessage(std::string &data, bool compressed);
@@ -306,6 +332,8 @@ class DiscordClient {
 	void handleReconnect();
 
 	bool parseReady(JsonPull &p, ReadyData &ready, rapidjson::Document &voiceStates);
+	bool parseReadySupplemental(JsonPull &p);
+	void mergeFriendStatuses(const std::map<std::string, UserStatus> &statuses, const char *source);
 	bool parseReadyGuilds(JsonPull &p, ReadyData &ready, rapidjson::Document &voiceStates);
 	bool parseGuildFields(JsonPull &p, Guild &guild, const std::string &userId, rapidjson::Document *voiceStates,
 	                      bool keepDetails, bool *unavailable = nullptr);
@@ -339,6 +367,8 @@ class DiscordClient {
 	                                      const std::vector<std::string> &values, const std::string &nonce);
 	std::string buildModalSubmit(const Modal &modal, const std::string &nonce);
 	void handlePresenceUpdate(const rapidjson::Value &d);
+	void handleReadySupplemental(const rapidjson::Value &d);
+	void handleRelationshipUpdate(const rapidjson::Value &d, bool added);
 	void handleUserSettingsUpdate(const rapidjson::Value &d);
 	void handleUserGuildSettingsUpdate(const rapidjson::Value &d);
 	void handleSessionsReplace(const rapidjson::Value &d);

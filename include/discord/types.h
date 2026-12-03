@@ -196,6 +196,13 @@ struct Sticker {
 	int format_type = 0;
 };
 
+// One of Discord's own sticker packs (the "standard" stickers such as Wumpus).
+struct StickerPack {
+	std::string id;
+	std::string name;
+	std::vector<struct Sticker> stickers;
+};
+
 struct Emoji {
 	std::string id;
 	std::string name;

@@ -15,6 +15,7 @@
 #include "ui/server_list_screen.h"
 #include "ui/settings_screen.h"
 #include "ui/text_measure_cache.h"
+#include "ui/file_picker_screen.h"
 #include "ui/theme_manager_screen.h"
 #include "utils/redraw.h"
 #include "utils/utf8_utils.h"
@@ -341,6 +342,9 @@ void ScreenManager::setScreen(ScreenType type) {
 		break;
 	case ScreenType::THEME_MANAGER:
 		currentScreen = std::make_unique<ThemeManagerScreen>();
+		break;
+	case ScreenType::FILE_PICKER:
+		currentScreen = std::make_unique<FilePickerScreen>();
 		break;
 	}
 
@@ -697,6 +701,7 @@ void ScreenManager::drawHamburgerButton() {
 }
 
 void ScreenManager::showToast(const std::string &message) {
+	std::lock_guard<std::mutex> lock(toastMutex);
 	toastMessage = message;
 	toastTimer = 120;
 }
@@ -723,7 +728,12 @@ bool ScreenManager::shouldShowBackArrow() const {
 }
 
 void ScreenManager::drawToast() {
-	float w = measureText(toastMessage, 0.5f, 0.5f) + 24.0f;
+	std::string message;
+	{
+		std::lock_guard<std::mutex> lock(toastMutex);
+		message = toastMessage;
+	}
+	float w = measureText(message, 0.5f, 0.5f) + 24.0f;
 	float h = 32.0f;
 	float x = (320.0f - w) / 2.0f;
 	float y = 180.0f;
@@ -735,7 +745,7 @@ void ScreenManager::drawToast() {
 	drawRoundedRect(x + 4, y + h - 2.0f, z + 0.01f, progressW, 1.5f, 0.75f, colorSelection());
 
 	C2D_SceneBegin(bottomTarget);
-	drawCenteredText(y + 9.0f, z + 0.02f, 0.5f, 0.5f, colorWhite(), toastMessage, 320.0f);
+	drawCenteredText(y + 9.0f, z + 0.02f, 0.5f, 0.5f, colorWhite(), message, 320.0f);
 }
 
 void drawText(float x, float y, float z, float scaleX, float scaleY, u32 color, const std::string &rawText) {

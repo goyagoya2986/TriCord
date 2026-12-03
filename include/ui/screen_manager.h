@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,8 @@ enum class ScreenType {
 	SETTINGS,
 	ABOUT,
 	DISCLAIMER,
-	THEME_MANAGER
+	THEME_MANAGER,
+	FILE_PICKER
 };
 
 class Screen {
@@ -182,6 +184,8 @@ class ScreenManager {
 	void drawToast();
 
 	std::string toastMessage;
+	// showToast() is also called from network threads, while the main thread draws the toast.
+	std::mutex toastMutex;
 	int toastTimer = 0;
 
 	bool inputActive = false;

@@ -1,4 +1,6 @@
 #include "ui/server_list_screen.h"
+#include "ui/forward_request.h"
+#include "ui/status_dot.h"
 #include "core/config.h"
 #include "core/i18n.h"
 #include "discord/avatar_cache.h"
@@ -26,9 +28,34 @@ constexpr float VOICE_BTN_Y = BOTTOM_SCREEN_HEIGHT - VoiceControls::BUTTON_SIZE 
 constexpr float VOICE_BTN_X = 320.0f - VoiceControls::WIDTH - 10.0f;
 } // namespace
 
+void ServerListScreen::onExit() {
+	// Leaving this screen by any route abandons a forward that was not sent.
+	ForwardRequest::clear();
+}
+
+void ServerListScreen::forwardTo(const Discord::Channel &channel) {
+	auto &client = Discord::DiscordClient::getInstance();
+	if (!client.canSendMessage(channel.id)) {
+		ScreenManager::getInstance().showToast(TR("message.no_permission"));
+		return;
+	}
+
+	const std::string fromChannel = ForwardRequest::channelId;
+	const std::string messageId = ForwardRequest::messageId;
+	ForwardRequest::clear();
+
+	client.forwardMessage(fromChannel, messageId, channel.id, [](bool success, int statusCode) {
+		ScreenManager::getInstance().showToast(TR(success ? "forward.done" : "forward.failed"));
+	});
+	ScreenManager::getInstance().returnToPreviousScreen();
+}
+
 ServerListScreen::ServerListScreen()
     : repeatTimer(0), lastKey(0), animationProgress(0.0f), loadingAngle(0.0f), animTimer(0.0f) {
 	Logger::log("ServerListScreen initialized");
+	if (ForwardRequest::active) {
+		ScreenManager::getInstance().showToast(TR("forward.choose"));
+	}
 
 	auto &sm = ScreenManager::getInstance();
 	selectedIndex = sm.getLastServerIndex();
@@ -1248,7 +1275,14 @@ void ServerListScreen::update() {
 			}
 		}
 
-		if (kDown & KEY_X) {
+		// While choosing where to forward, B on the server list gives the forward up.
+		if ((kDown & KEY_B) && ForwardRequest::active) {
+			ForwardRequest::clear();
+			ScreenManager::getInstance().returnToPreviousScreen();
+			return;
+		}
+
+		if ((kDown & KEY_X) && !ForwardRequest::active) {
 			if (selectedIndex >= 0 && selectedIndex < (int)listItems.size()) {
 				const auto &item = listItems[selectedIndex];
 				if (!item.isFolder && !item.isDm) {
@@ -1336,7 +1370,7 @@ void ServerListScreen::update() {
 			if (voice.getState() == Discord::VoiceState::ESTABLISHED && !voice.isServerMuted()) {
 				voice.setMuted(!voice.isMuted());
 			}
-		} else if (kDown & KEY_X) {
+		} else if ((kDown & KEY_X) && !ForwardRequest::active) {
 			if (selectedChannelIndex >= 0 && selectedChannelIndex < (int)sortedChannels.size()) {
 				const auto &ch = sortedChannels[selectedChannelIndex];
 				// DMs have no entry in the guild notification tree, so the menu has nothing to act on.
@@ -1352,8 +1386,14 @@ void ServerListScreen::update() {
 		} else if (kDown & KEY_A) {
 			if (selectedChannelIndex >= 0 && selectedChannelIndex < (int)sortedChannels.size()) {
 				const auto &ch = sortedChannels[selectedChannelIndex];
-				if (ch.type == 0 || ch.type == 5 || ch.type == 10 || ch.type == 11 || ch.type == 12 || ch.type == 1 ||
-				    ch.type == 3) {
+				if (ForwardRequest::active) {
+					// Only channels that hold text messages can receive a forward.
+					if (ch.type == 0 || ch.type == 5 || ch.type == 10 || ch.type == 11 || ch.type == 12 ||
+					    ch.type == 1 || ch.type == 3) {
+						forwardTo(ch);
+					}
+				} else if (ch.type == 0 || ch.type == 5 || ch.type == 10 || ch.type == 11 || ch.type == 12 ||
+				           ch.type == 1 || ch.type == 3) {
 					Discord::DiscordClient::getInstance().setSelectedChannelId(ch.id);
 					ScreenManager::getInstance().pushScreen(ScreenType::MESSAGES);
 				} else if (ch.type == 15) {
@@ -1591,6 +1631,13 @@ void ServerListScreen::drawChannelList(float x, float y, float alpha) {
 					C2D_DrawImageAt(img, avatarX + (avatarSize - fallback) / 2.0f, dmY + (dmHeight - fallback) / 2.0f,
 					                0.5f, &tint, fallback / tex->width, fallback / tex->height);
 				}
+			}
+
+			// A friend's status, as a dot on the corner of the avatar (nothing for someone who is not a friend).
+			if (ch.type == 1 && !ch.recipients.empty()) {
+				drawStatusDot(avatarX + avatarSize - 4.0f, dmY + (dmHeight + avatarSize) / 2.0f - 4.0f, 0.55f,
+				              Discord::DiscordClient::getInstance().getFriendStatus(ch.recipients[0].id),
+				              ScreenManager::colorBackground());
 			}
 
 			float nameX = avatarX + avatarSize + 8.0f;

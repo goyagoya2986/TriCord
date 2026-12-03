@@ -3,11 +3,13 @@
 #define STBI_NO_GIF
 #include "stb_image.h"
 
+#include "utils/exif_thumbnail.h"
 #include "utils/image_utils.h"
 #include "utils/system_utils.h"
 #include <malloc.h>
 #include <math.h>
 #include <string.h>
+#include <string>
 #include <vector>
 
 namespace Utils {
@@ -198,6 +200,23 @@ TiledData decodeToTiled(const unsigned char *data, size_t size, int maxWidth, in
 	result.p2h = p2_h;
 	result.vramSize = vramSize;
 	return result;
+}
+
+TiledData decodePreview(const unsigned char *data, size_t size, int maxDim) {
+	int w = 0, h = 0, c = 0;
+	const bool known = stbi_info_from_memory(data, (int)size, &w, &h, &c) != 0;
+	// Decoding takes 4 bytes per pixel, and the Old 3DS has far less memory to spare.
+	const int64_t pixelLimit = System::isNew3DS() ? 4000000 : 1500000;
+	if (known && (int64_t)w * h <= pixelLimit) {
+		return decodeToTiled(data, size, maxDim, maxDim);
+	}
+
+	std::string thumbnail;
+	if (extractExifThumbnail(data, size, thumbnail)) {
+		return decodeToTiled(reinterpret_cast<const unsigned char *>(thumbnail.data()), thumbnail.size(), maxDim,
+		                     maxDim);
+	}
+	return TiledData{};
 }
 
 C3D_Tex *createTexture(const TiledData &tiled) {

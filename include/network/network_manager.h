@@ -31,6 +31,15 @@ class NetworkManager {
 	void enqueue(std::string url, std::string method, std::string body, RequestPriority priority,
 	             ResponseCallback callback, std::map<std::string, std::string> extraHeaders = {});
 
+	// Sends `payloadJson` and the file at `filePath` as one multipart/form-data POST.
+	void enqueueUpload(std::string url, std::string payloadJson, std::string filePath, std::string fileName,
+	                   std::string fileMime, RequestPriority priority, ResponseCallback callback,
+	                   std::map<std::string, std::string> extraHeaders = {});
+
+	// Downloads `url` straight into the file at `outputPath`. The file is deleted if the download fails.
+	void enqueueDownload(std::string url, std::string outputPath, RequestPriority priority, ResponseCallback callback,
+	                     std::map<std::string, std::string> extraHeaders = {});
+
 	HttpResponse perform(HttpRequest request);
 
 	void getQueueDepths(size_t &realtime, size_t &interactive, size_t &background);
