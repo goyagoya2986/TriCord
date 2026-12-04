@@ -6,9 +6,9 @@ on:
       create_release:
         description: "GitHub Releaseを作成する（QRコードによるFBIリモートインストールに必須）"
         type: boolean
-        default: false
+        default: true
       include_3dsx:
-        description: "成果物に .3dsx を含める"
+        description: "成果物に .3dsx と .smdh を含める"
         type: boolean
         default: false
 
@@ -177,7 +177,12 @@ jobs:
           bannertool -h | head -n 5 || true
 
       - name: Build
-        run: make -j"$(nproc)"
+        run: |
+          set -e
+          make cia -j"$(nproc)"
+          if [ "${{ inputs.include_3dsx }}" = "true" ]; then
+            make 3dsx -j"$(nproc)"
+          fi
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
@@ -185,7 +190,8 @@ jobs:
           name: TriCord-${{ steps.meta.outputs.timestamp }}
           path: |
             TriCord.cia
-            ${{ inputs.include_3dsx && 'TriCord.3dsx' || 'TriCord.cia' }}
+            ${{ inputs.include_3dsx && 'TriCord.3dsx' || '' }}
+            ${{ inputs.include_3dsx && 'TriCord.smdh' || '' }}
           if-no-files-found: error
 
       - name: Publish Release
@@ -196,7 +202,8 @@ jobs:
           name: TriCord (${{ steps.meta.outputs.timestamp }})
           files: |
             TriCord.cia
-            ${{ inputs.include_3dsx && 'TriCord.3dsx' || 'TriCord.cia' }}
+            ${{ inputs.include_3dsx && 'TriCord.3dsx' || '' }}
+            ${{ inputs.include_3dsx && 'TriCord.smdh' || '' }}
 
       - name: Print QR Code in Step Summary
         if: ${{ inputs.create_release }}
