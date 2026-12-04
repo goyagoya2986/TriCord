@@ -38,11 +38,154 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm git make zip unzip curl python python-qrcode
+          apt-get update
+          PKGS="curl git make zip unzip xz-utils zstd jq gh"
+          for pkg in $PKGS; do
+            if ! command -v "$pkg" >/dev/null 2>&1; then
+              apt-get install -y "$pkg"
+            fi
+          done
+          if ! command -v qrencode >/dev/null 2>&1; then
+            apt-get install -y qrencode || true
+          fi
+          if ! command -v python3 >/dev/null 2>&1; then
+            apt-get install -y python3 || true
+          fi
+          if ! command -v file >/dev/null 2>&1; then
+            apt-get install -y file || true
+          fi
+          if ! command -v sudo >/dev/null 2>&1; then
+            apt-get install -y sudo || true
+          fi
+          if ! command -v pacman >/dev/null 2>&1; then
+            apt-get install -y pacman || true
+          fi
+          if ! command -v makepkg >/dev/null 2>&1; then
+            apt-get install -y makepkg || true
+          fi
+          if ! command -v bsdtar >/dev/null 2>&1; then
+            apt-get install -y libarchive-tools || true
+          fi
+          mkdir -p "$HOME/.local/bin"
+          if ! command -v dkp-pacman >/dev/null 2>&1; then
+            cat > "$HOME/.local/bin/dkp-pacman" <<'EOS'
+          #!/bin/sh
+          exec pacman "$@"
+          EOS
+            chmod +x "$HOME/.local/bin/dkp-pacman"
+          fi
+          if ! command -v dkp-makepkg >/dev/null 2>&1; then
+            cat > "$HOME/.local/bin/dkp-makepkg" <<'EOS'
+          #!/bin/sh
+          exec makepkg "$@"
+          EOS
+            chmod +x "$HOME/.local/bin/dkp-makepkg"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "=== tools ==="
+          for tool in git make zip unzip curl xz zstd jq gh qrencode python3 file sudo pacman makepkg bsdtar dkp-pacman dkp-makepkg; do
+            command -v "$tool" || echo "missing: $tool"
+          done
+      - name: Cache 3DS libraries
+        uses: actions/cache@v4
+        with:
+          path: /opt/devkitpro/portlibs/3ds
+          key: portlibs-3ds-v1
+      - name: Install the 3DS libraries
+        run: |
+          set -e
+          PREFIX=/opt/devkitpro
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITARM=/opt/devkitpro/devkitARM
+          export PATH=/opt/devkitpro/devkitARM/bin:$PATH
+          mkdir -p "$PREFIX/portlibs/3ds"
+          echo "=== /opt/devkitpro ==="
+          ls -la /opt/devkitpro || true
+          echo "=== portlibs ==="
+          ls -la /opt/devkitpro/portlibs/3ds || true
+          echo "=== dkp-pacman config ==="
+          conf=/opt/devkitpro/pacman/etc/pacman.conf
+          ls -l /opt/devkitpro/pacman/etc/pacman.conf || true
+          if [ -f "$conf" ]; then
+            sed -i '/^\[options\]/a XferCommand = /usr/bin/curl -L -C - -f -A "dkp-pacman" -o %o %u' "$conf"
+            echo "--- pacman.conf [options] ---"
+            sed -n '/^\[options\]/,/^\[/p' "$conf" | head -n 30
+          fi
+          build_pkgbuild() {
+            local pkgbuild="$1"
+            local workdir
+            workdir="$(dirname "$pkgbuild")"
+            (
+              cd "$workdir" || exit 1
+              # shellcheck disable=SC1091
+              source "$pkgbuild"
+              for src in "${source[@]}"; do
+                local fname="${src%%::*}"
+                if [ "$fname" = "$src" ]; then
+                  fname="$(basename "$src")"
+                fi
+                local url="${src##*::}"
+                case "$fname" in
+                  *.tar.gz|*.tgz) tar -xzf "$fname" ;;
+                  *.tar.xz) tar -xJf "$fname" ;;
+                  *.zip) unzip -o -q "$fname" ;;
+                esac
+              done
+              if declare -F prepare >/dev/null; then prepare; fi
+              if declare -F build >/dev/null; then build; fi
+              if declare -F package >/dev/null; then
+                mkdir -p "$pkgdir"
+                package
+              fi
+            )
+          }
+          if ls "$PREFIX/portlibs/3ds/include/libctru.h" >/dev/null 2>&1 && ls "$PREFIX/portlibs/3ds/lib/libcitro3d.a" >/dev/null 2>&1; then
+            echo "portlibs already present (cache hit)"
+          elif dkp-pacman -Sy --noconfirm 3ds-libctru 3ds-citro3d 3ds-citro2d 2>/tmp/dkp.log; then
+            echo "dkp-pacman install succeeded"
+            cat /tmp/dkp.log || true
+          else
+            echo "dkp-pacman failed (e.g. 403 from pkg.devkitpro.org). Building portlibs from devkitPro/pacman-packages..."
+            cat /tmp/dkp.log || true
+            if ! command -v gh >/dev/null 2>&1; then
+              echo "gh is required for fallback" >&2
+              exit 1
+            fi
+            export GH_TOKEN="${{ secrets.GITHUB_TOKEN }}"
+            PKGS="libctru citro3d citro2d"
+            mkdir -p /tmp/fallback
+            for pkgname in $PKGS; do
+              echo "=== fetching $pkgname ==="
+              rm -rf "/tmp/fallback/$pkgname"
+              git clone --depth=1 --filter=blob:none --sparse https://github.com/devkitPro/pacman-packages "/tmp/fallback/$pkgname"
+              cd "/tmp/fallback/$pkgname"
+              git sparse-checkout set "3ds/$pkgname"
+              cd "3ds/$pkgname"
+              pkgdir="$PREFIX/portlibs/3ds"
+              if ! build_pkgbuild "PKGBUILD"; then
+                echo "PKGBUILD build failed for $pkgname, falling back to prebuilt package..."
+                DL_URL=$(gh api "repos/devkitPro/pacman-packages/contents/3ds/${pkgname}" --jq '.[] | select(.name | test("\\.pkg\\.tar\\.zst$")) | .download_url' | head -n 1)
+                echo "download URL: $DL_URL"
+                curl -fSL -o "/tmp/$pkgname.pkg.tar.zst" "$DL_URL"
+                if command -v bsdtar >/dev/null 2>&1; then
+                  bsdtar -xvf "/tmp/$pkgname.pkg.tar.zst" -C "$PREFIX"
+                else
+                  zstd -dc "/tmp/$pkgname.pkg.tar.zst" | tar -xf - -C "$PREFIX"
+                fi
+              fi
+            done
+          fi
+          echo "=== verify ==="
+          ls -lh "$PREFIX/portlibs/3ds/include/libctru.h" "$PREFIX/portlibs/3ds/lib/libcitro3d.a" "$PREFIX/portlibs/3ds/lib/libcitro2d.a"
+      - name: Cache makerom and bannertool
+        uses: actions/cache@v4
+        with:
+          path: bin
+          key: "makerom-${{ env.MAKEROM_URL }}-${{ env.BANNERTOOL_URL }}"
       - name: Setup makerom in current path
         run: |
-          set -euo pipefail
-          BIN_DIR="$GITHUB_WORKSPACE/.bin"
+          set -e
+          BIN_DIR="$GITHUB_WORKSPACE/bin"
           mkdir -p "$BIN_DIR"
           if [ ! -x "$BIN_DIR/makerom" ]; then
             echo "Building makerom ${{ env.MAKEROM_TAG }} from source"
@@ -54,6 +197,13 @@ jobs:
             install -m 755 makerom-src/makerom/bin/makerom "$BIN_DIR/makerom"
             rm -rf makerom-src
           fi
+          makerom -help | head -n 5 || true
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+      - name: Setup bannertool
+        run: |
+          set -e
+          BIN_DIR="$GITHUB_WORKSPACE/bin"
+          mkdir -p "$BIN_DIR"
           if [ ! -x "$BIN_DIR/bannertool" ]; then
             echo "Downloading bannertool from ${{ env.BANNERTOOL_URL }}"
             curl -fsSL -o bannertool.zip "${{ env.BANNERTOOL_URL }}"
@@ -65,114 +215,70 @@ jobs:
             fi
             rm -rf bannertool.zip bannertool-bin
           fi
-          makerom -help >/dev/null
-          bannertool --help >/dev/null
+          bannertool --help | head -n 5 || true
           echo "$BIN_DIR" >> "$GITHUB_PATH"
-      - name: Build CIA
+      - name: Build
         run: |
-          set -euo pipefail
-          make -C "Fluxer_TriCord" -f Makefile.cia
-      - name: Package build outputs
-        run: |
-          set -euo pipefail
-          OUTDIR="Fluxer_TriCord/Build-Output"
-          mkdir -p "$OUTDIR"
-          if [ ! -f "$OUTDIR/Fluxer_TriCord.cia" ]; then
-            echo "Fluxer_TriCord.cia was not produced" >&2
-            ls -la "$OUTDIR" || true
-            exit 1
-          fi
+          set -e
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITARM=/opt/devkitpro/devkitARM
+          export PATH=/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin:$PATH
+          ls -R Fluxer_TriCord | head -n 100
+          make cia
           if [ "${{ inputs.include_3dsx }}" = "true" ]; then
-            cp -f "Fluxer_TriCord/Fluxer_TriCord.3dsx" "$OUTDIR/Fluxer_TriCord.3dsx"
-            cp -f "Fluxer_TriCord/Fluxer_TriCord.smdh" "$OUTDIR/Fluxer_TriCord.smdh"
+            make 3dsx
           fi
-          echo "### Build outputs" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Timestamp (JST): ${{ steps.meta.outputs.timestamp }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Include .3dsx/.smdh: ${{ inputs.include_3dsx }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Create Release: ${{ inputs.create_release }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          ls -lh "$OUTDIR" >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload build artifacts
+          echo "=== artifacts ==="
+          find . -maxdepth 4 -type f \( -name '*.cia' -o -name '*.3dsx' -o -name '*.smdh' \) -print
+      - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Fluxer_TriCord-${{ steps.meta.outputs.timestamp }}
-          path: Fluxer_TriCord/Build-Output
-          if-no-files-found: error
-      - name: Upload artifacts for release
-        if: inputs.create_release
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-files
+          name: TriCord-${{ steps.meta.outputs.timestamp }}
           path: |
-            Fluxer_TriCord/Build-Output/Fluxer_TriCord.cia
-            Fluxer_TriCord/Build-Output/Fluxer_TriCord.3dsx
-            Fluxer_TriCord/Build-Output/Fluxer_TriCord.smdh
-          if-no-files-found: ignore
-      - name: Create GitHub Release
+            Fluxer_TriCord/TriCord.cia
+            Fluxer_TriCord/TriCord.3dsx
+            Fluxer_TriCord/TriCord.smdh
+          if-no-files-found: error
+      - name: Publish Release
+        if: inputs.create_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ steps.meta.outputs.timestamp }}
+          name: TriCord ${{ steps.meta.outputs.timestamp }}
+          files: |
+            Fluxer_TriCord/TriCord.cia
+            Fluxer_TriCord/TriCord.3dsx
+            Fluxer_TriCord/TriCord.smdh
+          fail_on_unmatched_files: false
+          generate_release_notes: true
+      - name: Print QR Code
         if: inputs.create_release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: Fluxer_TriCord-${{ steps.meta.outputs.timestamp }}
         run: |
-          set -euo pipefail
-          OUTDIR="Fluxer_TriCord/Build-Output"
-          mkdir -p "$OUTDIR"
-          if [ ! -f "$OUTDIR/Fluxer_TriCord.cia" ]; then
-            echo "Fluxer_TriCord.cia is missing" >&2
-            exit 1
-          fi
-          if [ ! -f "$OUTDIR/qr.png" ]; then
-            python3 -m pip install --break-system-packages qrcode[pil] >/dev/null
-            python3 - << 'PY'
-          import os
+          set -e
+          TAG="build-${{ steps.meta.outputs.timestamp }}"
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/TriCord.cia"
+          {
+            echo "## 3DS FBI リモートインストール用 QRコード"
+            echo ""
+            echo "FBIからこのQRコードを読み取ると、以下のCIAを直接ダウンロードできます。"
+            echo ""
+            echo "- Release: ${TAG}"
+            echo "- CIA: ${DOWNLOAD_URL}"
+            echo ""
+            echo '```text'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if command -v qrencode >/dev/null 2>&1; then
+            qrencode -t ANSIUTF8 "${DOWNLOAD_URL}" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+          else
+            python3 -c "import qrcode" 2>/dev/null && python3 - <<'PY' | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
           import qrcode
-          cia_path = os.path.join(os.environ["OUTDIR"], "Fluxer_TriCord.cia")
-          url = os.environ["DOWNLOAD_URL"]
-          img = qrcode.make(url)
-          img.save(os.path.join(os.environ["OUTDIR"], "qr.png"))
+          qr = qrcode.QRCode(border=1)
+          qr.add_data("${DOWNLOAD_URL}")
+          qr.make()
+          for row in qr.get_matrix():
+              print(''.join('##' if cell else '  ' for cell in row))
           PY
           fi
-          gh release create "$TAG" "$OUTDIR/Fluxer_TriCord.cia" "$OUTDIR/Fluxer_TriCord.3dsx" "$OUTDIR/Fluxer_TriCord.smdh" "$OUTDIR/qr.png" --title "$TAG" --notes "Fluxer_TriCord build"
-      - name: Print QR code
-        if: inputs.create_release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          OUTDIR="Fluxer_TriCord/Build-Output"
-          TAG="Fluxer_TriCord-${{ steps.meta.outputs.timestamp }}"
-          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Fluxer_TriCord.cia"
-          echo "### Remote install" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "FBIからこのQRコードを読み取ると、以下のCIAを直接ダウンロードできます。" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "[QRコード](${DOWNLOAD_URL})" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Release: ${TAG}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- CIA: ${DOWNLOAD_URL}" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          python3 - << 'PY'
-          import os
-          import subprocess
-          import sys
-          from qrcode import QRCode
-          from qrcode.constants import ERROR_CORRECT_M
-          url = os.environ["DOWNLOAD_URL"]
-          qr = QRCode(error_correction=ERROR_CORRECT_M)
-          qr.add_data(url)
-          qr.make()
-          matrix = qr.get_matrix()
-          lines = []
-          for row in matrix:
-            line = "".join("##" if cell else "  " for cell in row)
-            lines.append(line)
-          subprocess.run(
-            ["gh", "release", "upload", os.environ["TAG"], os.path.join(os.environ["OUTDIR"], "qr.png"), "--clobber"],
-            check=True,
-          )
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-            f.write("```\n")
-            f.write("\n".join(lines))
-            f.write("\n```\n")
-          PY
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
