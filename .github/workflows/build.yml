@@ -13,8 +13,14 @@ on:
         default: false
 
 env:
-  MAKEROM_URL: "https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip"
-  BANNERTOOL_URL: "https://github.com/diasurgical/bannertool/releases/download/1.2.0/bannertool.zip"
+  # The prebuilt makerom-v0.19.0 Ubuntu binary requires GLIBC_2.38, but the
+  # devkitpro/devkitarm container ships glibc 2.36, so it cannot run there.
+  # Build makerom from source (same version, pinned by tag) inside the
+  # container instead; the resulting binary links the container's glibc.
+  # NOTE: the older v0.18.1 prebuilt binary is not an option either - it
+  # segfaults in the CIA step for this project (verified locally).
+  MAKEROM_TAG: "makerom-v0.19.0"
+  BANNERTOOL_URL: "https://github.com/Epicpkmn11/bannertool/releases/download/v1.2.2/bannertool.zip"
 
 jobs:
   build:
@@ -22,196 +28,151 @@ jobs:
     container: devkitpro/devkitarm:latest
     permissions:
       contents: write
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
       - name: Set build timestamp (JST)
         id: meta
         run: |
           echo "timestamp=$(TZ='Asia/Tokyo' date +'%Y%m%d-%H%M%S')" >> "$GITHUB_OUTPUT"
-
       - name: Install build tools
         run: |
-          set -e
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          PKGS="git curl ca-certificates unzip zip build-essential cmake pkg-config patch xz-utils bzip2"
-          if [ "${{ inputs.create_release }}" = "true" ]; then
-            PKGS="$PKGS qrencode"
-          fi
-          apt-get install -y --no-install-recommends $PKGS
-
-      - name: Cache 3DS libraries (devkitPro portlibs)
-        id: cache-dkp
-        uses: actions/cache@v4
-        with:
-          path: /opt/devkitpro/portlibs/3ds
-          key: dkp-portlibs-3ds-v3-${{ hashFiles('**/Makefile', '**/CMakeLists.txt') }}
-          restore-keys: |
-            dkp-portlibs-3ds-v3-
-
-      - name: Install the 3DS libraries
-        run: |
-          set -e
-          PORTLIBS="/opt/devkitpro/portlibs/3ds"
-          if [ -f "$PORTLIBS/lib/libz.a" ] && [ -f "$PORTLIBS/lib/libmbedtls.a" ] && [ -f "$PORTLIBS/lib/libcurl.a" ]; then
-            echo "All required 3DS libraries are already present."
-            exit 0
-          fi
-          rm -f /var/lib/pacman/db.lck
-          for conf in /etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.conf; do
-            if [ -f "$conf" ] && ! grep -q '^XferCommand' "$conf"; then
-              sed -i '/^\[options\]/a XferCommand = /usr/bin/curl -L -C - -f -A "dkp-pacman" -o %o %u' "$conf"
-            fi
-          done
-          if dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib; then
-            echo "Installed 3DS libraries via dkp-pacman."
-            exit 0
-          fi
-          echo "dkp-pacman failed (e.g. 403 from pkg.devkitpro.org). Building portlibs from devkitPro/pacman-packages..."
-          git clone --depth=1 https://github.com/devkitPro/pacman-packages.git /tmp/dkp-pkgs
-          build_pkgbuild() {
-            local pkg_dir="/tmp/dkp-pkgs/$1"
-            local work_dir="/tmp/work-$(basename "$1")"
-            local pkg_out="/tmp/out-$(basename "$1")"
-            rm -rf "$work_dir" "$pkg_out"
-            mkdir -p "$work_dir" "$pkg_out"
-            cp -a "$pkg_dir"/. "$work_dir"/
-            (
-              cd "$work_dir"
-              export srcdir="$work_dir"
-              export pkgdir="$pkg_out"
-              unset -f prepare build package 2>/dev/null || true
-              source ./PKGBUILD
-              for src in "${source[@]}"; do
-                local url="${src#*::}"
-                local fname="${src%%::*}"
-                if [[ "$src" != *"::"* ]]; then
-                  fname="$(basename "$url")"
-                fi
-                if [[ "$url" == http://* || "$url" == https://* || "$url" == ftp://* ]]; then
-                  curl -fsSL -L -o "$fname" "$url"
-                  case "$fname" in
-                    *.tar.gz|*.tgz) tar -xzf "$fname" ;;
-                    *.tar.xz|*.txz) tar -xJf "$fname" ;;
-                    *.tar.bz2|*.tbz2) tar -xjf "$fname" ;;
-                    *.zip) unzip -q -o "$fname" ;;
-                  esac
-                fi
-              done
-              if declare -f prepare >/dev/null; then
-                (cd "$srcdir" && prepare)
-              fi
-              (cd "$srcdir" && build)
-              (cd "$srcdir" && package)
-            )
-            cp -a "$pkg_out"/* /
-            rm -rf "$work_dir" "$pkg_out"
-          }
-          build_pkgbuild 3ds/zlib
-          build_pkgbuild 3ds/mbedtls
-          build_pkgbuild 3ds/curl
-          rm -rf /tmp/dkp-pkgs
-
-      - name: Cache makerom and bannertool
-        id: cache-tools
-        uses: actions/cache@v4
-        continue-on-error: true
-        with:
-          path: ./bin
-          key: 3ds-tools-v5-${{ hashFiles('.github/workflows/build.yml') }}
-          restore-keys: |
-            3ds-tools-v5-
-
+          set -euo pipefail
+          pacman -Syu --noconfirm git make zip unzip curl python python-qrcode
       - name: Setup makerom in current path
         run: |
-          set -e
-          BIN_DIR="$GITHUB_WORKSPACE/bin"
+          set -euo pipefail
+          BIN_DIR="$GITHUB_WORKSPACE/.bin"
           mkdir -p "$BIN_DIR"
-          echo "$BIN_DIR" >> "$GITHUB_PATH"
-          export PATH="$BIN_DIR:$PATH"
           if [ ! -x "$BIN_DIR/makerom" ]; then
-            echo "Downloading makerom from ${{ env.MAKEROM_URL }}"
-            curl -fsSL -o makerom.zip "${{ env.MAKEROM_URL }}"
-            unzip -o makerom.zip -d makerom-bin
-            MAKEROM_SRC="$(find makerom-bin -type f -name makerom | head -n 1)"
-            if [ -z "$MAKEROM_SRC" ]; then
-              echo "makerom binary not found in archive" >&2
-              exit 1
-            fi
-            install -m 755 "$MAKEROM_SRC" "$BIN_DIR/makerom"
-            rm -rf makerom.zip makerom-bin
+            echo "Building makerom ${{ env.MAKEROM_TAG }} from source"
+            git clone --depth=1 --branch "${{ env.MAKEROM_TAG }}" https://github.com/3DSGuy/Project_CTR.git makerom-src
+            # At this tag the makerom makefile does not build its vendored
+            # deps automatically, so build them first.
+            make -C makerom-src/makerom deps
+            make -C makerom-src/makerom -j"$(nproc)"
+            install -m 755 makerom-src/makerom/bin/makerom "$BIN_DIR/makerom"
+            rm -rf makerom-src
           fi
-          makerom -help | head -n 5 || true
-
-      - name: Setup bannertool in current path
-        run: |
-          set -e
-          BIN_DIR="$GITHUB_WORKSPACE/bin"
-          mkdir -p "$BIN_DIR"
-          echo "$BIN_DIR" >> "$GITHUB_PATH"
-          export PATH="$BIN_DIR:$PATH"
           if [ ! -x "$BIN_DIR/bannertool" ]; then
             echo "Downloading bannertool from ${{ env.BANNERTOOL_URL }}"
             curl -fsSL -o bannertool.zip "${{ env.BANNERTOOL_URL }}"
             unzip -o bannertool.zip -d bannertool-bin
-            if [ -f "bannertool-bin/linux-x86_64/bannertool" ]; then
-              BANNERTOOL_SRC="bannertool-bin/linux-x86_64/bannertool"
+            if [ -x bannertool-bin/bannertool ]; then
+              install -m 755 bannertool-bin/bannertool "$BIN_DIR/bannertool"
             else
-              BANNERTOOL_SRC="$(find bannertool-bin -type f -name "bannertool" | head -n 1)"
+              install -m 755 "$(command -v bannertool)" "$BIN_DIR/bannertool"
             fi
-            if [ -z "$BANNERTOOL_SRC" ]; then
-              echo "bannertool binary not found in archive" >&2
-              exit 1
-            fi
-            install -m 755 "$BANNERTOOL_SRC" "$BIN_DIR/bannertool"
             rm -rf bannertool.zip bannertool-bin
           fi
-          bannertool -h | head -n 5 || true
-
-      - name: Build
+          makerom -help >/dev/null
+          bannertool --help >/dev/null
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+      - name: Build CIA
         run: |
-          set -e
-          make cia -j"$(nproc)"
-          if [ "${{ inputs.include_3dsx }}" = "true" ]; then
-            make 3dsx -j"$(nproc)"
+          set -euo pipefail
+          make -C "Fluxer_TriCord" -f Makefile.cia
+      - name: Package build outputs
+        run: |
+          set -euo pipefail
+          OUTDIR="Fluxer_TriCord/Build-Output"
+          mkdir -p "$OUTDIR"
+          if [ ! -f "$OUTDIR/Fluxer_TriCord.cia" ]; then
+            echo "Fluxer_TriCord.cia was not produced" >&2
+            ls -la "$OUTDIR" || true
+            exit 1
           fi
-
-      - name: Upload Artifacts
+          if [ "${{ inputs.include_3dsx }}" = "true" ]; then
+            cp -f "Fluxer_TriCord/Fluxer_TriCord.3dsx" "$OUTDIR/Fluxer_TriCord.3dsx"
+            cp -f "Fluxer_TriCord/Fluxer_TriCord.smdh" "$OUTDIR/Fluxer_TriCord.smdh"
+          fi
+          echo "### Build outputs" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Timestamp (JST): ${{ steps.meta.outputs.timestamp }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Include .3dsx/.smdh: ${{ inputs.include_3dsx }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Create Release: ${{ inputs.create_release }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh "$OUTDIR" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: TriCord-${{ steps.meta.outputs.timestamp }}
-          path: |
-            TriCord.cia
-            ${{ inputs.include_3dsx && 'TriCord.3dsx' || '' }}
-            ${{ inputs.include_3dsx && 'TriCord.smdh' || '' }}
+          name: Fluxer_TriCord-${{ steps.meta.outputs.timestamp }}
+          path: Fluxer_TriCord/Build-Output
           if-no-files-found: error
-
-      - name: Publish Release
-        if: ${{ inputs.create_release }}
-        uses: softprops/action-gh-release@v2
+      - name: Upload artifacts for release
+        if: inputs.create_release
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: build-${{ steps.meta.outputs.timestamp }}
-          name: TriCord (${{ steps.meta.outputs.timestamp }})
-          files: |
-            TriCord.cia
-            ${{ inputs.include_3dsx && 'TriCord.3dsx' || '' }}
-            ${{ inputs.include_3dsx && 'TriCord.smdh' || '' }}
-
-      - name: Print QR Code in Step Summary
-        if: ${{ inputs.create_release }}
+          name: release-files
+          path: |
+            Fluxer_TriCord/Build-Output/Fluxer_TriCord.cia
+            Fluxer_TriCord/Build-Output/Fluxer_TriCord.3dsx
+            Fluxer_TriCord/Build-Output/Fluxer_TriCord.smdh
+          if-no-files-found: ignore
+      - name: Create GitHub Release
+        if: inputs.create_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: Fluxer_TriCord-${{ steps.meta.outputs.timestamp }}
         run: |
-          set -e
-          CIA_URL="https://github.com/${{ github.repository }}/releases/download/build-${{ steps.meta.outputs.timestamp }}/TriCord.cia"
-          echo "Download URL: $CIA_URL"
-          {
-            echo "## 3DS FBI リモートインストール用 QRコード"
-            echo ""
-            echo "URL: \`$CIA_URL\`"
-            echo ""
-            echo '```text'
-            qrencode -t UTF8 "$CIA_URL"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          OUTDIR="Fluxer_TriCord/Build-Output"
+          mkdir -p "$OUTDIR"
+          if [ ! -f "$OUTDIR/Fluxer_TriCord.cia" ]; then
+            echo "Fluxer_TriCord.cia is missing" >&2
+            exit 1
+          fi
+          if [ ! -f "$OUTDIR/qr.png" ]; then
+            python3 -m pip install --break-system-packages qrcode[pil] >/dev/null
+            python3 - << 'PY'
+          import os
+          import qrcode
+          cia_path = os.path.join(os.environ["OUTDIR"], "Fluxer_TriCord.cia")
+          url = os.environ["DOWNLOAD_URL"]
+          img = qrcode.make(url)
+          img.save(os.path.join(os.environ["OUTDIR"], "qr.png"))
+          PY
+          fi
+          gh release create "$TAG" "$OUTDIR/Fluxer_TriCord.cia" "$OUTDIR/Fluxer_TriCord.3dsx" "$OUTDIR/Fluxer_TriCord.smdh" "$OUTDIR/qr.png" --title "$TAG" --notes "Fluxer_TriCord build"
+      - name: Print QR code
+        if: inputs.create_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OUTDIR="Fluxer_TriCord/Build-Output"
+          TAG="Fluxer_TriCord-${{ steps.meta.outputs.timestamp }}"
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Fluxer_TriCord.cia"
+          echo "### Remote install" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "FBIからこのQRコードを読み取ると、以下のCIAを直接ダウンロードできます。" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "[QRコード](${DOWNLOAD_URL})" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Release: ${TAG}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- CIA: ${DOWNLOAD_URL}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          python3 - << 'PY'
+          import os
+          import subprocess
+          import sys
+          from qrcode import QRCode
+          from qrcode.constants import ERROR_CORRECT_M
+          url = os.environ["DOWNLOAD_URL"]
+          qr = QRCode(error_correction=ERROR_CORRECT_M)
+          qr.add_data(url)
+          qr.make()
+          matrix = qr.get_matrix()
+          lines = []
+          for row in matrix:
+            line = "".join("##" if cell else "  " for cell in row)
+            lines.append(line)
+          subprocess.run(
+            ["gh", "release", "upload", os.environ["TAG"], os.path.join(os.environ["OUTDIR"], "qr.png"), "--clobber"],
+            check=True,
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+            f.write("```\n")
+            f.write("\n".join(lines))
+            f.write("\n```\n")
+          PY
