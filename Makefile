@@ -294,7 +294,7 @@ endif
 #---------------------------------------------------------------------------------
 # main targets
 #---------------------------------------------------------------------------------
-.PHONY: all cia
+.PHONY: all 3dsx cia
 
 all: $(OUTPUT).3dsx $(OUTPUT).cia
 
@@ -319,6 +319,7 @@ icon.icn : $(APP_ICON)
 	@$(BANNERTOOL) makesmdh -s "$(APP_TITLE)" -l "$(APP_TITLE)" -p "$(APP_AUTHOR)" -i $(APP_ICON) -o icon.icn > /dev/null
 	@echo built ... $(notdir $@)
 
+3dsx: $(OUTPUT).3dsx
 cia: $(OUTPUT).cia
 
 #---------------------------------------------------------------------------------
