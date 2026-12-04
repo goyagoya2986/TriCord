@@ -14,6 +14,7 @@ on:
 
 env:
   MAKEROM_URL: "https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip"
+  BANNERTOOL_URL: "https://github.com/carstene1ns/3ds-bannertool/releases/download/1.2.3/bannertool-1.2.3-linux.tar.gz"
 
 jobs:
   build:
@@ -119,14 +120,14 @@ jobs:
           build_pkgbuild 3ds/curl
           rm -rf /tmp/dkp-pkgs
 
-      - name: Cache makerom
-        id: cache-makerom
+      - name: Cache makerom and bannertool
+        id: cache-tools
         uses: actions/cache@v4
         with:
           path: bin
-          key: 3ds-makerom-${{ hashFiles('.github/workflows/build.yml') }}
+          key: 3ds-tools-v2-${{ hashFiles('.github/workflows/build.yml') }}
           restore-keys: |
-            3ds-makerom-
+            3ds-tools-v2-
 
       - name: Setup makerom in current path
         run: |
@@ -150,6 +151,30 @@ jobs:
           fi
 
           makerom -help | head -n 5 || true
+
+      - name: Setup bannertool in current path
+        run: |
+          set -e
+          BIN_DIR="$GITHUB_WORKSPACE/bin"
+          mkdir -p "$BIN_DIR"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          export PATH="$BIN_DIR:$PATH"
+
+          if [ ! -x "$BIN_DIR/bannertool" ]; then
+            echo "Downloading bannertool from ${{ env.BANNERTOOL_URL }}"
+            curl -fsSL -o bannertool.tar.gz "${{ env.BANNERTOOL_URL }}"
+            mkdir -p bannertool-bin
+            tar -xzf bannertool.tar.gz -C bannertool-bin
+            BANNERTOOL_SRC="$(find bannertool-bin -type f -name bannertool | head -n 1)"
+            if [ -z "$BANNERTOOL_SRC" ]; then
+              echo "bannertool binary not found in archive" >&2
+              exit 1
+            fi
+            install -m 755 "$BANNERTOOL_SRC" "$BIN_DIR/bannertool"
+            rm -rf bannertool.tar.gz bannertool-bin
+          fi
+
+          bannertool -h | head -n 5 || true
 
       - name: Build
         run: make -j"$(nproc)"
