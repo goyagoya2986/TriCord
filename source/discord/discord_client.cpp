@@ -5,6 +5,8 @@
 #include "log.h"
 #include "network/http_client.h"
 #include "network/network_manager.h"
+#include "discord/expression_parse.h"
+#include "utils/file_utils.h"
 #include "utils/gif_decoder.h"
 #include "utils/image_utils.h"
 #include "utils/json_utils.h"
@@ -44,7 +46,9 @@ constexpr size_t MAX_EPHEMERAL_PER_CHANNEL = 20;
 
 bool hasRoomForGuildData() { return Utils::System::heapFreeBytes() >= GUILD_DATA_RESERVE; }
 
-bool isStreamedEvent(const std::string &event) { return event == "READY" || event == "GUILD_CREATE"; }
+bool isStreamedEvent(const std::string &event) {
+	return event == "READY" || event == "GUILD_CREATE" || event == "READY_SUPPLEMENTAL";
+}
 
 // False when the text ends before "t", which for a prefix means it comes later.
 bool peekEventName(const char *json, size_t size, std::string &event) {
@@ -919,6 +923,8 @@ void DiscordClient::processStreamedMessage(Network::JsonInputStream &stream, con
 		} else if (event == "READY") {
 			ready = std::make_unique<ReadyData>();
 			parsed = parseReady(p, *ready, voiceStates);
+		} else if (event == "READY_SUPPLEMENTAL") {
+			parsed = parseReadySupplemental(p);
 		} else if (event == "GUILD_CREATE") {
 			guild = std::make_unique<Guild>();
 			std::string userId = getCurrentUser().id;
@@ -1171,6 +1177,12 @@ void DiscordClient::handleDispatch(const rapidjson::Document &doc) {
 		handleInteractionResult(d, InteractionResult::MODAL);
 	} else if (t == "PRESENCE_UPDATE") {
 		handlePresenceUpdate(d);
+	} else if (t == "READY_SUPPLEMENTAL") {
+		handleReadySupplemental(d);
+	} else if (t == "RELATIONSHIP_ADD") {
+		handleRelationshipUpdate(d, true);
+	} else if (t == "RELATIONSHIP_REMOVE") {
+		handleRelationshipUpdate(d, false);
 	} else if (t == "USER_SETTINGS_UPDATE") {
 		handleUserSettingsUpdate(d);
 	} else if (t == "MESSAGE_ACK") {
@@ -1327,7 +1339,59 @@ struct DiscordClient::ReadyData {
 	std::map<std::string, GuildNotificationSettings> notificationSettings;
 	std::map<std::string, ReadState> readStates;
 	std::string resumeGatewayUrl;
+	// The friend list, and the friends' status, as far as READY carries them.
+	bool hasRelationships = false;
+	std::vector<std::string> friendIds;
+	std::map<std::string, UserStatus> friendStatuses;
 };
+
+namespace {
+
+// Reads one presence entry. READY's merged_presences uses "user_id", a presence update nests a "user" object.
+void addPresenceEntry(const rapidjson::Value &entry, std::map<std::string, UserStatus> &out) {
+	if (!entry.IsObject()) {
+		return;
+	}
+	std::string userId = Utils::Json::getString(entry, "user_id");
+	if (userId.empty() && entry.HasMember("user") && entry["user"].IsObject()) {
+		userId = Utils::Json::getString(entry["user"], "id");
+	}
+	if (userId.empty()) {
+		return;
+	}
+
+	UserStatus status = stringToStatus(Utils::Json::getString(entry, "status"));
+	// If the overall status is missing or says offline, but a device (desktop, phone, web) is listed as
+	// active, believe the device. Someone who is only on a phone should not look offline.
+	if ((status == UserStatus::OFFLINE || status == UserStatus::UNKNOWN) && entry.HasMember("client_status") &&
+	    entry["client_status"].IsObject()) {
+		for (auto it = entry["client_status"].MemberBegin(); it != entry["client_status"].MemberEnd(); ++it) {
+			if (!it->value.IsString()) {
+				continue;
+			}
+			const UserStatus device = stringToStatus(it->value.GetString());
+			if (device == UserStatus::ONLINE || device == UserStatus::IDLE || device == UserStatus::DND) {
+				status = device;
+				break;
+			}
+		}
+	}
+	out[userId] = status;
+}
+
+// The id of the other person in a relationship entry, or "" if it is not a friend.
+std::string friendIdOf(const rapidjson::Value &relationship) {
+	if (!relationship.IsObject() || Utils::Json::getInt(relationship, "type") != 1) {
+		return "";
+	}
+	std::string id = Utils::Json::getString(relationship, "id");
+	if (id.empty() && relationship.HasMember("user") && relationship["user"].IsObject()) {
+		id = Utils::Json::getString(relationship["user"], "id");
+	}
+	return id;
+}
+
+} // namespace
 
 Guild *DiscordClient::findGuildLocked(const std::string &guildId) {
 	for (auto &guild : guilds) {
@@ -1372,6 +1436,31 @@ bool DiscordClient::parseReady(JsonPull &p, ReadyData &ready, rapidjson::Documen
 		}
 		if (key == "guilds") {
 			return parseReadyGuilds(p, ready, voiceStates);
+		}
+		if (key == "relationships") {
+			ready.hasRelationships = true;
+			return forEachElement(p, item, [&](const rapidjson::Value &r) {
+				const std::string id = friendIdOf(r);
+				if (!id.empty()) {
+					ready.friendIds.push_back(id);
+				}
+			});
+		}
+		if (key == "presences") {
+			return forEachElement(p, item, [&](const rapidjson::Value &e) { addPresenceEntry(e, ready.friendStatuses); });
+		}
+		if (key == "merged_presences") {
+			// Only the "friends" part is wanted. The "guilds" part can be large and is skipped.
+			JsonPull::Token opened = openValue(p);
+			if (opened != JsonPull::Token::START_OBJECT) {
+				return opened == JsonPull::Token::START_ARRAY ? p.skipRest() : opened != JsonPull::Token::NONE;
+			}
+			return forEachMember(p, [&](const std::string &part) {
+				if (part != "friends") {
+					return p.skipValue();
+				}
+				return forEachElement(p, item, [&](const rapidjson::Value &e) { addPresenceEntry(e, ready.friendStatuses); });
+			});
 		}
 		if (key == "private_channels") {
 			setStatus(Core::I18n::getInstance().get("login.status.loading_direct_messages"));
@@ -1654,6 +1743,21 @@ void DiscordClient::applyReady(ReadyData &ready, rapidjson::Document &voiceState
 			ready.user.status = stringToStatus(session.second);
 			break;
 		}
+	}
+
+	if (ready.hasRelationships) {
+		// READY holds the whole friend list, so it replaces what was known before.
+		std::lock_guard<std::mutex> lock(presenceMutex);
+		friendIds = std::set<std::string>(ready.friendIds.begin(), ready.friendIds.end());
+		friendStatuses.clear();
+		for (const auto &entry : ready.friendStatuses) {
+			if (friendIds.count(entry.first)) {
+				friendStatuses[entry.first] = entry.second;
+			}
+		}
+		Logger::log("[Presence] READY: %zu friends, %zu with a status", friendIds.size(), friendStatuses.size());
+	} else {
+		Logger::log("[Presence] READY had no friend list");
 	}
 
 	if (connectionCallback) {
@@ -2286,7 +2390,123 @@ void DiscordClient::handlePresenceUpdate(const rapidjson::Value &d) {
 		std::string statusStr = Utils::Json::getString(d, "status");
 		currentUser.status = stringToStatus(statusStr);
 		Logger::log("[Gateway] Own presence updated via PRESENCE_UPDATE to %s", statusStr.c_str());
+		return;
 	}
+
+	// A friend's status. Updates about anyone else are ignored, as the list would soon go stale.
+	std::lock_guard<std::mutex> presenceLock(presenceMutex);
+	if (friendIds.count(userId)) {
+		std::map<std::string, UserStatus> read;
+		addPresenceEntry(d, read);
+		const std::string statusText = Utils::Json::getString(d, "status");
+		friendStatuses[userId] = read.count(userId) ? read[userId] : stringToStatus(statusText);
+		Logger::log("[Presence] friend ...%s -> %s", userId.size() > 4 ? userId.substr(userId.size() - 4).c_str() : userId.c_str(),
+		            statusText.c_str());
+	} else {
+		static int ignored = 0;
+		if (ignored < 3) {
+			ignored++;
+			Logger::log("[Presence] update for someone who is not a friend (%d)", ignored);
+		}
+	}
+}
+
+// With some gateway settings the friends' status arrives in READY_SUPPLEMENTAL instead of READY.
+void DiscordClient::handleReadySupplemental(const rapidjson::Value &d) {
+	if (!d.HasMember("merged_presences") || !d["merged_presences"].IsObject()) {
+		return;
+	}
+	const rapidjson::Value &merged = d["merged_presences"];
+	if (!merged.HasMember("friends") || !merged["friends"].IsArray()) {
+		return;
+	}
+	std::map<std::string, UserStatus> statuses;
+	for (rapidjson::SizeType i = 0; i < merged["friends"].Size(); i++) {
+		addPresenceEntry(merged["friends"][i], statuses);
+	}
+	mergeFriendStatuses(statuses, "READY_SUPPLEMENTAL (DOM)");
+}
+
+// Adds the statuses of people on the friend list. Others in the list are ignored.
+void DiscordClient::mergeFriendStatuses(const std::map<std::string, UserStatus> &statuses, const char *source) {
+	size_t used = 0;
+	{
+		std::lock_guard<std::mutex> lock(presenceMutex);
+		for (const auto &entry : statuses) {
+			if (friendIds.count(entry.first)) {
+				friendStatuses[entry.first] = entry.second;
+				used++;
+			}
+		}
+	}
+	Logger::log("[Presence] %s: %zu statuses, %zu for friends", source, statuses.size(), used);
+}
+
+// READY_SUPPLEMENTAL can hold the members of every server, so it is read piece by piece, and only the
+// friends' status is kept.
+bool DiscordClient::parseReadySupplemental(JsonPull &p) {
+	if (!p.next() || p.token() != JsonPull::Token::START_OBJECT) {
+		return false;
+	}
+	Utils::Json::ScratchDocument scratch;
+	rapidjson::Document &item = scratch.get();
+	std::map<std::string, UserStatus> statuses;
+
+	const bool ok = forEachMember(p, [&](const std::string &key) {
+		if (key != "merged_presences") {
+			return p.skipValue();
+		}
+		JsonPull::Token opened = openValue(p);
+		if (opened != JsonPull::Token::START_OBJECT) {
+			return opened == JsonPull::Token::START_ARRAY ? p.skipRest() : opened != JsonPull::Token::NONE;
+		}
+		return forEachMember(p, [&](const std::string &part) {
+			if (part != "friends") {
+				return p.skipValue();
+			}
+			return forEachElement(p, item, [&](const rapidjson::Value &e) { addPresenceEntry(e, statuses); });
+		});
+	});
+
+	mergeFriendStatuses(statuses, "READY_SUPPLEMENTAL");
+	return ok;
+}
+
+void DiscordClient::handleRelationshipUpdate(const rapidjson::Value &d, bool added) {
+	std::string id = Utils::Json::getString(d, "id");
+	if (id.empty() && d.HasMember("user") && d["user"].IsObject()) {
+		id = Utils::Json::getString(d["user"], "id");
+	}
+	if (id.empty()) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(presenceMutex);
+	if (added && Utils::Json::getInt(d, "type") == 1) {
+		friendIds.insert(id);
+	} else {
+		// Removed, or turned into something other than a friend (a request, a block).
+		friendIds.erase(id);
+		friendStatuses.erase(id);
+	}
+}
+
+bool DiscordClient::isFriend(const std::string &userId) const {
+	std::lock_guard<std::mutex> lock(presenceMutex);
+	return friendIds.count(userId) > 0;
+}
+
+UserStatus DiscordClient::getFriendStatus(const std::string &userId) const {
+	std::lock_guard<std::mutex> lock(presenceMutex);
+	if (!friendIds.count(userId)) {
+		return UserStatus::UNKNOWN;
+	}
+	auto it = friendStatuses.find(userId);
+	// A friend who is not listed is not online. A status we cannot read counts as offline too, so that
+	// UNKNOWN keeps meaning "not a friend".
+	if (it == friendStatuses.end() || it->second == UserStatus::UNKNOWN) {
+		return UserStatus::OFFLINE;
+	}
+	return it->second;
 }
 
 static std::string parseMuteEndTime(const rapidjson::Value &obj) {
@@ -3859,6 +4079,226 @@ void DiscordClient::postMessage(const std::string &channelId, const std::string 
 	    {{"Authorization", token},
 	     {"Content-Type", "application/json"},
 	     {"X-Context-Properties", "eyJsb2NhdGlvbiI6ImNoYXRfaW5wdXQifQ=="}});
+}
+
+void DiscordClient::sendSticker(const std::string &channelId, const std::string &stickerId, SendMessageCallback cb,
+                                const std::string &nonce) {
+	if (token.empty() || channelId.empty() || stickerId.empty()) {
+		if (cb) {
+			cb(Message(), false, 0);
+		}
+		return;
+	}
+
+	const std::string url = "https://discord.com/api/v10/channels/" + channelId + "/messages";
+
+	rapidjson::StringBuffer s;
+	rapidjson::Writer<rapidjson::StringBuffer> writer(s);
+	writer.StartObject();
+	writer.Key("sticker_ids");
+	writer.StartArray();
+	writer.String(stickerId.c_str());
+	writer.EndArray();
+	writer.Key("nonce");
+	writer.String(!nonce.empty() ? nonce.c_str() : std::to_string(osGetTime()).c_str());
+	writer.Key("tts");
+	writer.Bool(false);
+	writer.Key("flags");
+	writer.Int(0);
+	writer.EndObject();
+
+	Network::NetworkManager::getInstance().enqueue(
+	    url, "POST", s.GetString(), Network::RequestPriority::REALTIME,
+	    [this, cb](const Network::HttpResponse &resp) {
+		    if (!resp.success || resp.statusCode >= 400) {
+			    Logger::log("Failed to send sticker: %d (%s)", (int)resp.statusCode, resp.error.c_str());
+			    if (cb) {
+				    cb(Message(), false, (int)resp.statusCode);
+			    }
+			    return;
+		    }
+		    if (cb) {
+			    cb(parseSingleMessage(resp.body), true, (int)resp.statusCode);
+		    }
+	    },
+	    {{"Authorization", token},
+	     {"Content-Type", "application/json"},
+	     {"X-Context-Properties", "eyJsb2NhdGlvbiI6ImNoYXRfaW5wdXQifQ=="}});
+}
+
+void DiscordClient::fetchGuildEmojis(const std::string &guildId, std::function<void(bool, std::vector<Emoji>)> cb) {
+	if (token.empty() || guildId.empty()) {
+		cb(false, {});
+		return;
+	}
+	Network::NetworkManager::getInstance().enqueue(
+	    "https://discord.com/api/v10/guilds/" + guildId + "/emojis", "GET", "", Network::RequestPriority::INTERACTIVE,
+	    [cb](const Network::HttpResponse &resp) {
+		    std::vector<Emoji> emojis;
+		    const bool ok = resp.success && resp.statusCode < 400 && parseEmojiList(resp.body, emojis);
+		    cb(ok, std::move(emojis));
+	    },
+	    {{"Authorization", token}});
+}
+
+void DiscordClient::fetchGuildStickers(const std::string &guildId, std::function<void(bool, std::vector<Sticker>)> cb) {
+	if (token.empty() || guildId.empty()) {
+		cb(false, {});
+		return;
+	}
+	Network::NetworkManager::getInstance().enqueue(
+	    "https://discord.com/api/v10/guilds/" + guildId + "/stickers", "GET", "", Network::RequestPriority::INTERACTIVE,
+	    [cb](const Network::HttpResponse &resp) {
+		    std::vector<Sticker> stickers;
+		    const bool ok = resp.success && resp.statusCode < 400 && parseStickerList(resp.body, stickers);
+		    cb(ok, std::move(stickers));
+	    },
+	    {{"Authorization", token}});
+}
+
+void DiscordClient::fetchStickerPacks(std::function<void(bool, std::vector<StickerPack>)> cb) {
+	if (token.empty()) {
+		cb(false, {});
+		return;
+	}
+	Network::NetworkManager::getInstance().enqueue(
+	    "https://discord.com/api/v10/sticker-packs", "GET", "", Network::RequestPriority::INTERACTIVE,
+	    [cb](const Network::HttpResponse &resp) {
+		    std::vector<StickerPack> packs;
+		    const bool ok = resp.success && resp.statusCode < 400 && parseStickerPacks(resp.body, packs);
+		    cb(ok, std::move(packs));
+	    },
+	    {{"Authorization", token}});
+}
+
+void DiscordClient::forwardMessage(const std::string &fromChannelId, const std::string &messageId,
+                                   const std::string &toChannelId,
+                                   std::function<void(bool success, int statusCode)> cb) {
+	if (token.empty() || fromChannelId.empty() || messageId.empty() || toChannelId.empty()) {
+		if (cb) {
+			cb(false, 0);
+		}
+		return;
+	}
+
+	const std::string url = "https://discord.com/api/v10/channels/" + toChannelId + "/messages";
+
+	// A forward is a message whose message_reference has type 1 and names the original message.
+	rapidjson::StringBuffer s;
+	rapidjson::Writer<rapidjson::StringBuffer> writer(s);
+	writer.StartObject();
+	writer.Key("message_reference");
+	writer.StartObject();
+	writer.Key("type");
+	writer.Int(1);
+	writer.Key("message_id");
+	writer.String(messageId.c_str());
+	writer.Key("channel_id");
+	writer.String(fromChannelId.c_str());
+	writer.EndObject();
+	writer.Key("nonce");
+	writer.String(std::to_string(osGetTime()).c_str());
+	writer.Key("tts");
+	writer.Bool(false);
+	writer.Key("flags");
+	writer.Int(0);
+	writer.EndObject();
+
+	Network::NetworkManager::getInstance().enqueue(
+	    url, "POST", s.GetString(), Network::RequestPriority::REALTIME,
+	    [cb](const Network::HttpResponse &resp) {
+		    const bool ok = resp.success && resp.statusCode < 400;
+		    if (!ok) {
+			    Logger::log("Failed to forward message: %d (%s)", (int)resp.statusCode, resp.error.c_str());
+		    }
+		    if (cb) {
+			    cb(ok, (int)resp.statusCode);
+		    }
+	    },
+	    {{"Authorization", token},
+	     {"Content-Type", "application/json"},
+	     {"X-Context-Properties", "eyJsb2NhdGlvbiI6ImNoYXRfaW5wdXQifQ=="}});
+}
+
+void DiscordClient::sendFile(const std::string &channelId, const std::string &filePath, const std::string &content,
+                              const std::string &replyId, SendMessageCallback cb, const std::string &nonce) {
+	auto fail = [&cb](int code) {
+		if (cb) {
+			cb(Message(), false, code);
+		}
+	};
+
+	const std::string mime = Utils::File::uploadMimeType(filePath);
+	if (token.empty() || channelId.empty() || mime.empty()) {
+		fail(0);
+		return;
+	}
+
+	// Check now that the file opens, so a bad path fails here and not after the request is queued.
+	FILE *probe = fopen(filePath.c_str(), "rb");
+	if (!probe) {
+		Logger::log("Cannot open %s for upload", filePath.c_str());
+		fail(0);
+		return;
+	}
+	fclose(probe);
+
+	// The name goes into a quoted multipart header, so keep quotes and control characters out of it.
+	std::string fileName = Utils::File::baseName(filePath);
+	for (char &c : fileName) {
+		if (c == '"' || c == '\\' || (unsigned char)c < 0x20) {
+			c = '_';
+		}
+	}
+
+	const std::string url = "https://discord.com/api/v10/channels/" + channelId + "/messages";
+
+	rapidjson::StringBuffer s;
+	rapidjson::Writer<rapidjson::StringBuffer> writer(s);
+	writer.StartObject();
+	if (!content.empty()) {
+		writer.Key("content");
+		writer.String(content.c_str());
+	}
+	writer.Key("nonce");
+	writer.String(!nonce.empty() ? nonce.c_str() : std::to_string(osGetTime()).c_str());
+	if (!replyId.empty()) {
+		writer.Key("message_reference");
+		writer.StartObject();
+		writer.Key("message_id");
+		writer.String(replyId.c_str());
+		writer.EndObject();
+	}
+	writer.Key("tts");
+	writer.Bool(false);
+	writer.Key("flags");
+	writer.Int(0);
+	writer.Key("attachments");
+	writer.StartArray();
+	writer.StartObject();
+	writer.Key("id");
+	writer.Int(0);
+	writer.Key("filename");
+	writer.String(fileName.c_str());
+	writer.EndObject();
+	writer.EndArray();
+	writer.EndObject();
+
+	Network::NetworkManager::getInstance().enqueueUpload(
+	    url, s.GetString(), filePath, fileName, mime, Network::RequestPriority::REALTIME,
+	    [this, cb](const Network::HttpResponse &resp) {
+		    if (!resp.success || resp.statusCode >= 400) {
+			    Logger::log("Failed to upload file: %d (%s)", (int)resp.statusCode, resp.error.c_str());
+			    if (cb) {
+				    cb(Message(), false, (int)resp.statusCode);
+			    }
+			    return;
+		    }
+		    if (cb) {
+			    cb(parseSingleMessage(resp.body), true, (int)resp.statusCode);
+		    }
+	    },
+	    {{"Authorization", token}, {"X-Context-Properties", "eyJsb2NhdGlvbiI6ImNoYXRfaW5wdXQifQ=="}});
 }
 
 void DiscordClient::sendMessageAsync(const std::string &channelId, const std::string &content, SuccessCallback cb) {

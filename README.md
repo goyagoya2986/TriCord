@@ -1,3 +1,5 @@
+# [日本語](README.ja.md)
+
 # TriCord
 ![License](https://img.shields.io/badge/license-GPLv3-green)
 ![Platform](https://img.shields.io/badge/platform-Nintendo%203DS-red)
@@ -24,6 +26,9 @@ This software is provided **"as is"**, and you use it at your own risk. The use 
 ## Features
 - QR code and email/password authentication
 - Text messaging with emoji, attachments, embeds, reactions, and replies
+- Image and video upload from the SD card (R in a channel)
+- Forward a message to another channel or DM (X menu)
+- Full-screen image viewer (L), and saving images and videos to `sdmc:/TriCord/saved/` (X menu or A in the viewer)
 - Multi-account support
 - Server, channel, and forum thread navigation
 - Customizable [themes](THEME_FORMAT.md) and internationalization (EN/JA)
@@ -98,7 +103,7 @@ Output: `TriCord.3dsx`, `TriCord.cia`, `TriCord.elf`
 - D-Pad: Navigate | A: Select | B: Back
 
 **Message View**
-- D-Pad: Scroll | B: Back | X: Open Menu | Y: Text input
+- D-Pad: Scroll | B: Back | X: Open Menu | Y: Text input | R: Send image/video | L: View image full screen
 
 **General**
 - Start: Exit the app | Select: Open the hamburger menu | L+R: Toggle Debug Log | R+L: Toggle Stats Overlay

@@ -130,12 +130,21 @@ bool isDiscordUrl(const std::string &url) {
 
 curl_slist *buildHeaderList(const HttpRequest &request) {
 	const bool discord = isDiscordUrl(request.url);
+	const bool upload = !request.filePath.empty();
 	curl_slist *list = nullptr;
 
 	for (const DefaultHeader &header : defaultHeaders) {
+		// curl writes the multipart Content-Type itself, because it carries the boundary.
+		if (upload && header.name == "Content-Type") {
+			continue;
+		}
 		if ((discord || !header.discordOnly) && request.headers.find(header.name) == request.headers.end()) {
 			list = curl_slist_append(list, header.line.c_str());
 		}
+	}
+	if (upload) {
+		// Without this curl waits for a 100-continue before sending a large body.
+		list = curl_slist_append(list, "Expect:");
 	}
 	for (const auto &pair : request.headers) {
 		list = curl_slist_append(list, (pair.first + ": " + pair.second).c_str());
@@ -145,6 +154,10 @@ curl_slist *buildHeaderList(const HttpRequest &request) {
 
 bool fitsInHeap(size_t bytes) {
 	return bytes <= LARGE_BODY || bytes + BODY_HEAP_MARGIN <= Utils::System::heapFreeBytes();
+}
+
+size_t receiveFile(void *contents, size_t size, size_t nmemb, void *userp) {
+	return fwrite(contents, size, nmemb, static_cast<FILE *>(userp)) * size;
 }
 
 size_t receiveBody(void *contents, size_t size, size_t nmemb, void *userp) {
@@ -193,6 +206,31 @@ size_t receiveHeader(char *line, size_t size, size_t nitems, void *userdata) {
 	return len;
 }
 
+curl_mime *buildUploadMime(CURL *easy, const HttpRequest &request) {
+	curl_mime *mime = curl_mime_init(easy);
+	if (!mime) {
+		return nullptr;
+	}
+
+	if (!request.body.empty()) {
+		curl_mimepart *json = curl_mime_addpart(mime);
+		curl_mime_name(json, "payload_json");
+		curl_mime_type(json, "application/json");
+		curl_mime_data(json, request.body.c_str(), request.body.size());
+	}
+
+	curl_mimepart *file = curl_mime_addpart(mime);
+	curl_mime_name(file, "files[0]");
+	curl_mime_filename(file, request.fileName.c_str());
+	curl_mime_type(file, request.fileMime.c_str());
+	// The file is read from disk while sending, so it never has to fit in memory.
+	if (curl_mime_filedata(file, request.filePath.c_str()) != CURLE_OK) {
+		curl_mime_free(mime);
+		return nullptr;
+	}
+	return mime;
+}
+
 CURLcode useSharedCaChain(CURL *, void *sslConfig, void *) {
 	mbedtls_ssl_conf_ca_chain(static_cast<mbedtls_ssl_config *>(sslConfig), sharedCaChain(), nullptr);
 	return CURLE_OK;
@@ -222,12 +260,21 @@ void initHttpDefaults() {
 	                 Utils::Base64::encode((const unsigned char *)properties.data(), properties.size()), true);
 }
 
-curl_slist *prepareTransfer(CURL *easy, const HttpRequest &request, HttpResponse &response) {
+curl_slist *prepareTransfer(CURL *easy, const HttpRequest &request, HttpResponse &response, curl_mime **mimeOut,
+                            FILE **fileOut) {
 	curl_easy_reset(easy);
 
 	curl_easy_setopt(easy, CURLOPT_URL, request.url.c_str());
 	curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-	curl_easy_setopt(easy, CURLOPT_TIMEOUT, request.timeoutSeconds);
+	if (request.filePath.empty() && request.outputPath.empty()) {
+		curl_easy_setopt(easy, CURLOPT_TIMEOUT, request.timeoutSeconds);
+	} else {
+		// A video can take many minutes over the 3DS's Wi-Fi, so an upload or a download gets no total limit.
+		// It is abandoned only when it moves under 1 KB/s for a minute.
+		curl_easy_setopt(easy, CURLOPT_TIMEOUT, 0L);
+		curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+		curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME, 60L);
+	}
 	curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(easy, CURLOPT_MAXREDIRS, MAX_REDIRECTS);
 	curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
@@ -246,18 +293,49 @@ curl_slist *prepareTransfer(CURL *easy, const HttpRequest &request, HttpResponse
 	curl_easy_setopt(easy, CURLOPT_SSL_CTX_FUNCTION, useSharedCaChain);
 
 	const std::string &method = request.method;
-	if (method == "POST") {
-		curl_easy_setopt(easy, CURLOPT_POST, 1L);
-	} else if (method != "GET") {
-		curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, method.c_str());
-	}
-	if (method == "POST" || method == "PATCH" || (method != "GET" && !request.body.empty())) {
-		curl_easy_setopt(easy, CURLOPT_POSTFIELDS, request.body.c_str());
-		curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, (long)request.body.length());
+	if (!request.filePath.empty()) {
+		curl_mime *mime = buildUploadMime(easy, request);
+		if (mime) {
+			curl_easy_setopt(easy, CURLOPT_MIMEPOST, mime);
+			if (mimeOut) {
+				*mimeOut = mime;
+			} else {
+				curl_mime_free(mime);
+			}
+		} else {
+			// The file could not be opened. An empty URL makes this transfer fail at once,
+			// and the caller reports it like any other failed request.
+			curl_easy_setopt(easy, CURLOPT_URL, "");
+		}
+	} else {
+		if (method == "POST") {
+			curl_easy_setopt(easy, CURLOPT_POST, 1L);
+		} else if (method != "GET") {
+			curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, method.c_str());
+		}
+		if (method == "POST" || method == "PATCH" || (method != "GET" && !request.body.empty())) {
+			curl_easy_setopt(easy, CURLOPT_POSTFIELDS, request.body.c_str());
+			curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, (long)request.body.length());
+		}
 	}
 
-	curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, receiveBody);
-	curl_easy_setopt(easy, CURLOPT_WRITEDATA, &response.body);
+	FILE *output = request.outputPath.empty() ? nullptr : fopen(request.outputPath.c_str(), "wb");
+	if (!request.outputPath.empty() && !output) {
+		// The destination cannot be written. An empty URL makes this transfer fail at once.
+		curl_easy_setopt(easy, CURLOPT_URL, "");
+	}
+	if (output) {
+		curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, receiveFile);
+		curl_easy_setopt(easy, CURLOPT_WRITEDATA, output);
+		if (fileOut) {
+			*fileOut = output;
+		} else {
+			fclose(output);
+		}
+	} else {
+		curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, receiveBody);
+		curl_easy_setopt(easy, CURLOPT_WRITEDATA, &response.body);
+	}
 	curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, receiveHeader);
 	curl_easy_setopt(easy, CURLOPT_HEADERDATA, &response);
 

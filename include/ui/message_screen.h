@@ -4,6 +4,7 @@
 #include "discord/types.h"
 #include "ui/screen_manager.h"
 #include "ui/emoji_picker.h"
+#include "ui/expression_picker.h"
 #include "ui/markdown_renderer.h"
 #include <memory>
 #include <mutex>
@@ -111,6 +112,21 @@ class MessageScreen : public Screen {
 	int selectedIndex;
 	std::recursive_mutex messageMutex;
 	bool isLoading;
+	// The path of an image chosen in the picker, sent once the messages have loaded.
+	std::string pendingImagePath;
+	bool uploadsRestored = false;
+	bool imageViewerOpen = false;
+	ExpressionPicker expressionPicker;
+	// True while the standard emoji picker is open to send an emoji as a message instead of reacting.
+	bool emojiSendMode = false;
+	std::vector<Discord::Attachment> viewerItems;
+	int viewerIndex = 0;
+	// Set while L is held together with R, which is a shortcut of its own and not a view press.
+	bool imageViewerKeyBlocked = false;
+	// The nonces of "uploading" placeholders that this screen put back after being reopened.
+	std::vector<std::string> restoredUploadNonces;
+	// Set while R is held together with L, which is the debug log shortcut and not a picker press.
+	bool imagePickerKeyBlocked = false;
 	bool isFetchingHistory;
 	bool requestHistoryFetch;
 	bool scrollInitialized;
@@ -241,6 +257,23 @@ class MessageScreen : public Screen {
 	float renderEmbed(const Discord::Embed &embed, float x, float y, float maxWidth,
 	                  const EmbedRenderCache *embedCache = nullptr);
 	void openKeyboard();
+	void openImagePicker();
+	// Server emoji and stickers (and Discord's standard stickers), and a single standard emoji sent as a message.
+	void openExpressionPicker();
+	void sendTextMessage(const std::string &content);
+	void sendStickerMessage(const Discord::Sticker &sticker);
+	void toggleReaction(const std::string &messageId, const Discord::Emoji &emoji);
+	// Full-screen view of the images attached to the selected message, and saving attachments to the SD card.
+	bool selectedHasImage();
+	void openImageViewer();
+	void handleImageViewerKeys(u32 kDown);
+	void drawImageViewerTop();
+	void drawImageViewerBottom();
+	void saveAttachments(const std::vector<Discord::Attachment> &items);
+	void sendPickedImage(const std::string &path);
+	// Uploads that were started in this channel and are still going when the screen is opened again.
+	void restoreUploads();
+	void dropFinishedUploads();
 	void showMessageOptions();
 
 	void scrollToBottom();

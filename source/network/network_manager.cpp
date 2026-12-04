@@ -16,6 +16,8 @@ constexpr int BACKGROUND = (int)RequestPriority::BACKGROUND;
 constexpr int64_t MIN_TICK_NS = 1000000LL;
 constexpr int64_t MAX_TICK_NS = 10000000LL;
 constexpr long EXTRA_CACHED_CONNECTIONS = 2;
+// Uploads have no time limit of their own: the transfer stops only when it stalls (see prepareTransfer).
+constexpr long UPLOAD_TIMEOUT_SECONDS = 0;
 } // namespace
 
 struct NetworkManager::SyncWait {
@@ -31,6 +33,8 @@ struct NetworkManager::Transfer {
 	HttpResponse response;
 	CURL *easy = nullptr;
 	curl_slist *headers = nullptr;
+	curl_mime *mime = nullptr;
+	FILE *file = nullptr;
 };
 
 NetworkManager::NetworkManager() = default;
@@ -98,6 +102,28 @@ void NetworkManager::enqueue(std::string url, std::string method, std::string bo
 	auto transfer = std::make_unique<Transfer>();
 	transfer->request = {std::move(url), std::move(method), std::move(body), std::move(extraHeaders),
 	                     HTTP_TIMEOUT_SECONDS};
+	transfer->priority = (int)priority;
+	transfer->callback = std::move(callback);
+	submit(std::move(transfer));
+}
+
+void NetworkManager::enqueueUpload(std::string url, std::string payloadJson, std::string filePath,
+                                   std::string fileName, std::string fileMime, RequestPriority priority,
+                                   ResponseCallback callback, std::map<std::string, std::string> extraHeaders) {
+	auto transfer = std::make_unique<Transfer>();
+	transfer->request = {std::move(url),         "POST",
+	                     std::move(payloadJson), std::move(extraHeaders),
+	                     UPLOAD_TIMEOUT_SECONDS, std::move(filePath),
+	                     std::move(fileName),    std::move(fileMime)};
+	transfer->priority = (int)priority;
+	transfer->callback = std::move(callback);
+	submit(std::move(transfer));
+}
+
+void NetworkManager::enqueueDownload(std::string url, std::string outputPath, RequestPriority priority,
+                                     ResponseCallback callback, std::map<std::string, std::string> extraHeaders) {
+	auto transfer = std::make_unique<Transfer>();
+	transfer->request = {std::move(url), "GET", "", std::move(extraHeaders), 0, "", "", "", std::move(outputPath)};
 	transfer->priority = (int)priority;
 	transfer->callback = std::move(callback);
 	submit(std::move(transfer));
@@ -180,7 +206,7 @@ void NetworkManager::startQueued() {
 		}
 
 		transfer->easy = easy;
-		transfer->headers = prepareTransfer(easy, transfer->request, transfer->response);
+		transfer->headers = prepareTransfer(easy, transfer->request, transfer->response, &transfer->mime, &transfer->file);
 		curl_multi_add_handle(multi, easy);
 		active.push_back(std::move(transfer));
 	}
@@ -198,8 +224,20 @@ void NetworkManager::finish(std::unique_ptr<Transfer> transfer, CURLcode result)
 	if (transfer->easy) {
 		curl_multi_remove_handle(multi, transfer->easy);
 		curl_slist_free_all(transfer->headers);
+		if (transfer->mime) {
+			curl_mime_free(transfer->mime);
+			transfer->mime = nullptr;
+		}
 		idleHandles.push_back(transfer->easy);
 		transfer->easy = nullptr;
+	}
+	if (transfer->file) {
+		fclose(transfer->file);
+		transfer->file = nullptr;
+		// Do not leave half a file behind.
+		if (!response.success) {
+			remove(transfer->request.outputPath.c_str());
+		}
 	}
 
 	const int priority = transfer->priority;
@@ -245,7 +283,16 @@ void NetworkManager::failAll() {
 	for (std::unique_ptr<Transfer> &transfer : active) {
 		curl_multi_remove_handle(multi, transfer->easy);
 		curl_slist_free_all(transfer->headers);
+		if (transfer->mime) {
+			curl_mime_free(transfer->mime);
+			transfer->mime = nullptr;
+		}
 		curl_easy_cleanup(transfer->easy);
+		if (transfer->file) {
+			fclose(transfer->file);
+			transfer->file = nullptr;
+			remove(transfer->request.outputPath.c_str());
+		}
 		if (transfer->waiter) {
 			transfer->waiter->response.error = "Network is shutting down";
 			LightEvent_Signal(&transfer->waiter->done);
