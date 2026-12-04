@@ -285,10 +285,10 @@ endif
 
 ifeq ($(OS),Windows_NT)
 	MAKEROM = makerom.exe
-	BANNERTOOL = bannertool.exe
+	BANNERTOOL = ./bannertool.exe
 else
 	MAKEROM = makerom
-	BANNERTOOL = bannertool
+	BANNERTOOL = ./bannertool
 endif
 
 #---------------------------------------------------------------------------------
