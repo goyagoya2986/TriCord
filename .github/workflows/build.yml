@@ -14,7 +14,7 @@ on:
 
 env:
   MAKEROM_URL: "https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip"
-  BANNERTOOL_URL: "https://github.com/carstene1ns/3ds-bannertool/releases/download/1.2.3/bannertool-1.2.3-linux.tar.gz"
+  BANNERTOOL_URL: "https://github.com/diasurgical/bannertool/releases/download/1.2.0/bannertool.zip"
 
 jobs:
   build:
@@ -60,22 +60,18 @@ jobs:
             echo "All required 3DS libraries are already present."
             exit 0
           fi
-
           rm -f /var/lib/pacman/db.lck
           for conf in /etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.conf; do
             if [ -f "$conf" ] && ! grep -q '^XferCommand' "$conf"; then
               sed -i '/^\[options\]/a XferCommand = /usr/bin/curl -L -C - -f -A "dkp-pacman" -o %o %u' "$conf"
             fi
           done
-
           if dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib; then
             echo "Installed 3DS libraries via dkp-pacman."
             exit 0
           fi
-
           echo "dkp-pacman failed (e.g. 403 from pkg.devkitpro.org). Building portlibs from devkitPro/pacman-packages..."
           git clone --depth=1 https://github.com/devkitPro/pacman-packages.git /tmp/dkp-pkgs
-
           build_pkgbuild() {
             local pkg_dir="/tmp/dkp-pkgs/$1"
             local work_dir="/tmp/work-$(basename "$1")"
@@ -114,7 +110,6 @@ jobs:
             cp -a "$pkg_out"/* /
             rm -rf "$work_dir" "$pkg_out"
           }
-
           build_pkgbuild 3ds/zlib
           build_pkgbuild 3ds/mbedtls
           build_pkgbuild 3ds/curl
@@ -125,9 +120,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: bin
-          key: 3ds-tools-v2-${{ hashFiles('.github/workflows/build.yml') }}
+          key: 3ds-tools-v3-${{ hashFiles('.github/workflows/build.yml') }}
           restore-keys: |
-            3ds-tools-v2-
+            3ds-tools-v3-
 
       - name: Setup makerom in current path
         run: |
@@ -136,7 +131,6 @@ jobs:
           mkdir -p "$BIN_DIR"
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           export PATH="$BIN_DIR:$PATH"
-
           if [ ! -x "$BIN_DIR/makerom" ]; then
             echo "Downloading makerom from ${{ env.MAKEROM_URL }}"
             curl -fsSL -o makerom.zip "${{ env.MAKEROM_URL }}"
@@ -149,7 +143,6 @@ jobs:
             install -m 755 "$MAKEROM_SRC" "$BIN_DIR/makerom"
             rm -rf makerom.zip makerom-bin
           fi
-
           makerom -help | head -n 5 || true
 
       - name: Setup bannertool in current path
@@ -159,21 +152,24 @@ jobs:
           mkdir -p "$BIN_DIR"
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           export PATH="$BIN_DIR:$PATH"
-
           if [ ! -x "$BIN_DIR/bannertool" ]; then
             echo "Downloading bannertool from ${{ env.BANNERTOOL_URL }}"
-            curl -fsSL -o bannertool.tar.gz "${{ env.BANNERTOOL_URL }}"
-            mkdir -p bannertool-bin
-            tar -xzf bannertool.tar.gz -C bannertool-bin
-            BANNERTOOL_SRC="$(find bannertool-bin -type f -name bannertool | head -n 1)"
-            if [ -z "$BANNERTOOL_SRC" ]; then
-              echo "bannertool binary not found in archive" >&2
+            curl -fsSL -o bannertool.zip "${{ env.BANNERTOOL_URL }}"
+            unzip -q -o bannertool.zip -d bannertool-src
+            SRC_DIR="$(find bannertool-src -maxdepth 2 -name "Makefile" -exec dirname {} \; | head -n 1)"
+            if [ -z "$SRC_DIR" ]; then
+              echo "Makefile not found in bannertool archive" >&2
               exit 1
             fi
-            install -m 755 "$BANNERTOOL_SRC" "$BIN_DIR/bannertool"
-            rm -rf bannertool.tar.gz bannertool-bin
+            make -C "$SRC_DIR" -j"$(nproc)"
+            BANNERTOOL_BIN="$(find "$SRC_DIR" -type f -executable -name "bannertool*" | head -n 1)"
+            if [ -z "$BANNERTOOL_BIN" ]; then
+              echo "bannertool binary not found after build" >&2
+              exit 1
+            fi
+            install -m 755 "$BANNERTOOL_BIN" "$BIN_DIR/bannertool"
+            rm -rf bannertool.zip bannertool-src
           fi
-
           bannertool -h | head -n 5 || true
 
       - name: Build
@@ -211,7 +207,6 @@ jobs:
           set -e
           CIA_URL="https://github.com/${{ github.repository }}/releases/download/build-${{ steps.meta.outputs.timestamp }}/TriCord.cia"
           echo "Download URL: $CIA_URL"
-
           {
             echo "## 3DS FBI リモートインストール用 QRコード"
             echo ""
