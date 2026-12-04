@@ -6,14 +6,21 @@ on:
       create_release:
         description: "GitHub Releaseを作成する（QRコードによるFBIリモートインストールに必須）"
         type: boolean
-        default: false
+        default: true
       include_3dsx:
-        description: "成果物に .3dsx を含める"
+        description: "成果物に .3dsx と .smdh を含める"
         type: boolean
         default: false
 
 env:
-  MAKEROM_URL: "https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip"
+  # The prebuilt makerom-v0.19.0 Ubuntu binary requires GLIBC_2.38, but the
+  # devkitpro/devkitarm container ships glibc 2.36, so it cannot run there.
+  # Build makerom from source (same version, pinned by tag) inside the
+  # container instead; the resulting binary links the container's glibc.
+  # NOTE: the older v0.18.1 prebuilt binary is not an option either - it
+  # segfaults in the CIA step for this project (verified locally).
+  MAKEROM_TAG: "makerom-v0.19.0"
+  BANNERTOOL_URL: "https://github.com/Epicpkmn11/bannertool/releases/download/v1.2.2/bannertool.zip"
 
 jobs:
   build:
@@ -59,22 +66,18 @@ jobs:
             echo "All required 3DS libraries are already present."
             exit 0
           fi
-
           rm -f /var/lib/pacman/db.lck
           for conf in /etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.conf; do
             if [ -f "$conf" ] && ! grep -q '^XferCommand' "$conf"; then
               sed -i '/^\[options\]/a XferCommand = /usr/bin/curl -L -C - -f -A "dkp-pacman" -o %o %u' "$conf"
             fi
           done
-
           if dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib; then
             echo "Installed 3DS libraries via dkp-pacman."
             exit 0
           fi
-
           echo "dkp-pacman failed (e.g. 403 from pkg.devkitpro.org). Building portlibs from devkitPro/pacman-packages..."
           git clone --depth=1 https://github.com/devkitPro/pacman-packages.git /tmp/dkp-pkgs
-
           build_pkgbuild() {
             local pkg_dir="/tmp/dkp-pkgs/$1"
             local work_dir="/tmp/work-$(basename "$1")"
@@ -113,20 +116,20 @@ jobs:
             cp -a "$pkg_out"/* /
             rm -rf "$work_dir" "$pkg_out"
           }
-
           build_pkgbuild 3ds/zlib
           build_pkgbuild 3ds/mbedtls
           build_pkgbuild 3ds/curl
           rm -rf /tmp/dkp-pkgs
 
-      - name: Cache makerom
-        id: cache-makerom
+      - name: Cache makerom and bannertool
+        id: cache-tools
         uses: actions/cache@v4
+        continue-on-error: true
         with:
-          path: bin
-          key: 3ds-makerom-${{ hashFiles('.github/workflows/build.yml') }}
+          path: ./bin
+          key: 3ds-tools-v5-${{ hashFiles('.github/workflows/build.yml') }}
           restore-keys: |
-            3ds-makerom-
+            3ds-tools-v5-
 
       - name: Setup makerom in current path
         run: |
@@ -135,24 +138,50 @@ jobs:
           mkdir -p "$BIN_DIR"
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           export PATH="$BIN_DIR:$PATH"
-
           if [ ! -x "$BIN_DIR/makerom" ]; then
-            echo "Downloading makerom from ${{ env.MAKEROM_URL }}"
-            curl -fsSL -o makerom.zip "${{ env.MAKEROM_URL }}"
-            unzip -o makerom.zip -d makerom-bin
-            MAKEROM_SRC="$(find makerom-bin -type f -name makerom | head -n 1)"
-            if [ -z "$MAKEROM_SRC" ]; then
-              echo "makerom binary not found in archive" >&2
-              exit 1
-            fi
-            install -m 755 "$MAKEROM_SRC" "$BIN_DIR/makerom"
-            rm -rf makerom.zip makerom-bin
+            echo "Building makerom ${{ env.MAKEROM_TAG }} from source"
+            git clone --depth=1 --branch "${{ env.MAKEROM_TAG }}" https://github.com/3DSGuy/Project_CTR.git makerom-src
+            # At this tag the makerom makefile does not build its vendored
+            # deps automatically, so build them first.
+            make -C makerom-src/makerom deps
+            make -C makerom-src/makerom -j"$(nproc)"
+            install -m 755 makerom-src/makerom/bin/makerom "$BIN_DIR/makerom"
+            rm -rf makerom-src
           fi
-
           makerom -help | head -n 5 || true
 
+      - name: Setup bannertool in current path
+        run: |
+          set -e
+          BIN_DIR="$GITHUB_WORKSPACE/bin"
+          mkdir -p "$BIN_DIR"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          export PATH="$BIN_DIR:$PATH"
+          if [ ! -x "$BIN_DIR/bannertool" ]; then
+            echo "Downloading bannertool from ${{ env.BANNERTOOL_URL }}"
+            curl -fsSL -o bannertool.zip "${{ env.BANNERTOOL_URL }}"
+            unzip -o bannertool.zip -d bannertool-bin
+            if [ -f "bannertool-bin/linux-x86_64/bannertool" ]; then
+              BANNERTOOL_SRC="bannertool-bin/linux-x86_64/bannertool"
+            else
+              BANNERTOOL_SRC="$(find bannertool-bin -type f -name "bannertool" | head -n 1)"
+            fi
+            if [ -z "$BANNERTOOL_SRC" ]; then
+              echo "bannertool binary not found in archive" >&2
+              exit 1
+            fi
+            install -m 755 "$BANNERTOOL_SRC" "$BIN_DIR/bannertool"
+            rm -rf bannertool.zip bannertool-bin
+          fi
+          bannertool -h | head -n 5 || true
+
       - name: Build
-        run: make -j"$(nproc)"
+        run: |
+          set -e
+          make cia -j"$(nproc)"
+          if [ "${{ inputs.include_3dsx }}" = "true" ]; then
+            make 3dsx -j"$(nproc)"
+          fi
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
@@ -160,7 +189,8 @@ jobs:
           name: TriCord-${{ steps.meta.outputs.timestamp }}
           path: |
             TriCord.cia
-            ${{ inputs.include_3dsx && 'TriCord.3dsx' || 'TriCord.cia' }}
+            ${{ inputs.include_3dsx && 'TriCord.3dsx' || '' }}
+            ${{ inputs.include_3dsx && 'TriCord.smdh' || '' }}
           if-no-files-found: error
 
       - name: Publish Release
@@ -171,7 +201,8 @@ jobs:
           name: TriCord (${{ steps.meta.outputs.timestamp }})
           files: |
             TriCord.cia
-            ${{ inputs.include_3dsx && 'TriCord.3dsx' || 'TriCord.cia' }}
+            ${{ inputs.include_3dsx && 'TriCord.3dsx' || '' }}
+            ${{ inputs.include_3dsx && 'TriCord.smdh' || '' }}
 
       - name: Print QR Code in Step Summary
         if: ${{ inputs.create_release }}
@@ -179,7 +210,6 @@ jobs:
           set -e
           CIA_URL="https://github.com/${{ github.repository }}/releases/download/build-${{ steps.meta.outputs.timestamp }}/TriCord.cia"
           echo "Download URL: $CIA_URL"
-
           {
             echo "## 3DS FBI リモートインストール用 QRコード"
             echo ""

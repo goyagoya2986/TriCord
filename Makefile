@@ -185,13 +185,16 @@ ifeq ($(strip $(NO_SMDH)),)
 	export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 endif
 
-.PHONY: all clean cia bootstrap
+.PHONY: all clean cia 3dsx bootstrap
 
 #---------------------------------------------------------------------------------
 all: bootstrap $(BUILD) $(GFXBUILD) $(DEPSDIR) $(ROMFS_T3XFILES) $(T3XHFILES)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 cia : bootstrap $(BUILD) $(GFXBUILD) $(DEPSDIR) $(ROMFS_T3XFILES) $(T3XHFILES)
+	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile $@
+
+3dsx : bootstrap $(BUILD) $(GFXBUILD) $(DEPSDIR) $(ROMFS_T3XFILES) $(T3XHFILES)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile $@
 
 bootstrap :
@@ -294,11 +297,13 @@ endif
 #---------------------------------------------------------------------------------
 # main targets
 #---------------------------------------------------------------------------------
-.PHONY: all cia
+.PHONY: all 3dsx cia
 
 all: $(OUTPUT).3dsx $(OUTPUT).cia
 
 $(OUTPUT).3dsx	:	$(OUTPUT).elf $(_3DSXDEPS)
+	@3dsxtool $< $@ $(_3DSXFLAGS)
+	@echo "built ... $(notdir $@)"
 
 $(OUTPUT).smdh : $(APP_ICON)
 	@smdhtool --create "$(APP_TITLE)" "$(APP_DESCRIPTION)" "$(APP_AUTHOR)" $(APP_ICON) $@
@@ -319,6 +324,7 @@ icon.icn : $(APP_ICON)
 	@$(BANNERTOOL) makesmdh -s "$(APP_TITLE)" -l "$(APP_TITLE)" -p "$(APP_AUTHOR)" -i $(APP_ICON) -o icon.icn > /dev/null
 	@echo built ... $(notdir $@)
 
+3dsx: $(OUTPUT).3dsx
 cia: $(OUTPUT).cia
 
 #---------------------------------------------------------------------------------
