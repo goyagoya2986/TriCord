@@ -41,22 +41,11 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           PKGS="git curl ca-certificates unzip zip build-essential cmake pkg-config patch xz-utils bzip2"
+          if [ "${{ inputs.create_release }}" = "true" ]; then
+            PKGS="$PKGS qrencode"
+          fi
           apt-get install -y --no-install-recommends $PKGS
-          if ! command -v qrencode >/dev/null 2>&1; then
-            apt-get install -y --no-install-recommends qrencode || true
-          fi
-          if ! command -v pacman >/dev/null 2>&1; then
-            echo "pacman not found in container (expected: devkitPro pacman is under /opt/devkitpro/pacman)"
-            ls /opt/devkitpro/pacman/bin || true
-          fi
-          mkdir -p "$HOME/.local/bin"
-          cat > "$HOME/.local/bin/dkp-pacman" <<'EOS'
-          #!/bin/sh
-          exec /opt/devkitpro/pacman/bin/pacman "$@"
-          EOS
-          chmod +x "$HOME/.local/bin/dkp-pacman"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Cache 3DS libraries
+      - name: Cache 3DS libraries (devkitPro portlibs)
         id: cache-dkp
         uses: actions/cache@v4
         with:
@@ -64,81 +53,82 @@ jobs:
           key: dkp-portlibs-3ds-v3-${{ hashFiles('**/Makefile', '**/CMakeLists.txt') }}
           restore-keys: |
             dkp-portlibs-3ds-v3-
-            dkp-portlibs-3ds-
       - name: Install the 3DS libraries
         run: |
           set -e
-          export DEVKITPRO=/opt/devkitpro
-          export DEVKITARM=/opt/devkitpro/devkitARM
-          export PATH=/opt/devkitpro/devkitARM/bin:$PATH
-          echo "=== /opt/devkitpro ==="
-          ls -la /opt/devkitpro || true
-          echo "=== portlibs ==="
-          ls -la /opt/devkitpro/portlibs/3ds || true
-          conf=/opt/devkitpro/pacman/etc/pacman.conf
-          ls -l /opt/devkitpro/pacman/etc/pacman.conf || true
-          if [ -f "$conf" ]; then
-            sed -i '/^\[options\]/a XferCommand = /usr/bin/curl -L -C - -f -A "dkp-pacman" -o %o %u' "$conf"
-            echo "--- pacman.conf [options] ---"
-            sed -n '/^\[options\]/,/^\[/p' "$conf" | head -n 30
+          PORTLIBS="/opt/devkitpro/portlibs/3ds"
+          if [ -f "$PORTLIBS/lib/libz.a" ] && [ -f "$PORTLIBS/lib/libmbedtls.a" ] && [ -f "$PORTLIBS/lib/libcurl.a" ]; then
+            echo "All required 3DS libraries are already present."
+            exit 0
           fi
+          rm -f /var/lib/pacman/db.lck
+          for conf in /etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.conf; do
+            if [ -f "$conf" ] && ! grep -q '^XferCommand' "$conf"; then
+              sed -i '/^\[options\]/a XferCommand = /usr/bin/curl -L -C - -f -A "dkp-pacman" -o %o %u' "$conf"
+            fi
+          done
+          if dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib; then
+            echo "Installed 3DS libraries via dkp-pacman."
+            exit 0
+          fi
+          echo "dkp-pacman failed (e.g. 403 from pkg.devkitpro.org). Building portlibs from devkitPro/pacman-packages..."
+          git clone --depth=1 https://github.com/devkitPro/pacman-packages.git /tmp/dkp-pkgs
           build_pkgbuild() {
-            local repo_path="$1"
-            local work_dir="/tmp/pkgbuild-build"
-            local pkg_out="/tmp/pkgbuild-out"
+            local pkg_dir="/tmp/dkp-pkgs/$1"
+            local work_dir="/tmp/work-$(basename "$1")"
+            local pkg_out="/tmp/out-$(basename "$1")"
             rm -rf "$work_dir" "$pkg_out"
             mkdir -p "$work_dir" "$pkg_out"
-            git clone --depth=1 --filter=blob:none --sparse https://github.com/devkitPro/pacman-packages "$work_dir"
-            (cd "$work_dir" && git sparse-checkout set "$repo_path")
-            local srcdir="$work_dir/$repo_path"
-            cp -a "$srcdir"/* /tmp/ 2>/dev/null || true
-            (cd "$srcdir" && for f in *; do cp -a "$f" "/tmp/pkgbuild-build/$f" 2>/dev/null || true; done)
-            cd "$srcdir" || exit 1
-            for src in "${source[@]}"; do
-              local url="${src#*::}"
-              local fname="${src%%::*}"
-              if [[ "$src" != *"::"* ]]; then
-                fname="$(basename "$url")"
+            cp -a "$pkg_dir"/. "$work_dir"/
+            (
+              cd "$work_dir"
+              export srcdir="$work_dir"
+              export pkgdir="$pkg_out"
+              unset -f prepare build package 2>/dev/null || true
+              source ./PKGBUILD
+              for src in "${source[@]}"; do
+                local url="${src#*::}"
+                local fname="${src%%::*}"
+                if [[ "$src" != *"::"* ]]; then
+                  fname="$(basename "$url")"
+                fi
+                if [[ "$url" == http://* || "$url" == https://* || "$url" == ftp://* ]]; then
+                  curl -fsSL -L -o "$fname" "$url"
+                  case "$fname" in
+                    *.tar.gz|*.tgz) tar -xzf "$fname" ;;
+                    *.tar.xz|*.txz) tar -xJf "$fname" ;;
+                    *.tar.bz2|*.tbz2) tar -xjf "$fname" ;;
+                    *.zip) unzip -q -o "$fname" ;;
+                  esac
+                fi
+              done
+              if declare -f prepare >/dev/null; then
+                (cd "$srcdir" && prepare)
               fi
-              if [[ "$url" == http://* || "$url" == https://* || "$url" == ftp://* ]]; then
-                echo "Downloading $url"
-                curl -fSL -o "$fname" "$url"
-                case "$fname" in
-                  *.tar.gz|*.tgz) tar -xzf "$fname" ;;
-                  *.tar.xz|*.txz) tar -xJf "$fname" ;;
-                  *.tar.bz2|*.tbz2) tar -xjf "$fname" ;;
-                  *.zip) unzip -q -o "$fname" ;;
-                esac
-              fi
-            done
-            if declare -f prepare >/dev/null; then
-              (cd "$srcdir" && prepare)
-            fi
-            (cd "$srcdir" && build)
-            (cd "$srcdir" && package)
+              (cd "$srcdir" && build)
+              (cd "$srcdir" && package)
+            )
             cp -a "$pkg_out"/* /
             rm -rf "$work_dir" "$pkg_out"
           }
           build_pkgbuild 3ds/zlib
           build_pkgbuild 3ds/mbedtls
           build_pkgbuild 3ds/curl
-          echo "=== verify ==="
-          ls -l /opt/devkitpro/portlibs/3ds/include/libctru.h
-          ls -l /opt/devkitpro/portlibs/3ds/lib/libcitro3d.a
-          ls -l /opt/devkitpro/portlibs/3ds/lib/libcitro2d.a
+          rm -rf /tmp/dkp-pkgs
       - name: Cache makerom and bannertool
         id: cache-tools
         uses: actions/cache@v4
+        continue-on-error: true
         with:
           path: ./bin
           key: 3ds-tools-v5-${{ hashFiles('.github/workflows/build.yml') }}
           restore-keys: |
             3ds-tools-v5-
-            3ds-tools-
       - name: Setup makerom in current path
         run: |
           set -e
-          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          export PATH="$BIN_DIR:$PATH"
           BIN_DIR="$GITHUB_WORKSPACE/bin"
           mkdir -p "$BIN_DIR"
           if [ ! -x "$BIN_DIR/makerom" ]; then
@@ -152,11 +142,11 @@ jobs:
             rm -rf makerom-src
           fi
           makerom -help | head -n 5 || true
-          echo "$BIN_DIR" >> "$GITHUB_PATH"
       - name: Setup bannertool in current path
         run: |
           set -e
-          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          export PATH="$BIN_DIR:$PATH"
           BIN_DIR="$GITHUB_WORKSPACE/bin"
           mkdir -p "$BIN_DIR"
           if [ ! -x "$BIN_DIR/bannertool" ]; then
@@ -166,7 +156,7 @@ jobs:
             if [ -f "bannertool-bin/linux-x86_64/bannertool" ]; then
               BANNERTOOL_SRC="bannertool-bin/linux-x86_64/bannertool"
             else
-              BANNERTOOL_SRC="$(find bannertool-bin -type f -name bannertool | head -n 1)"
+              BANNERTOOL_SRC="$(find bannertool-bin -type f -name "bannertool" | head -n 1)"
             fi
             if [ -z "$BANNERTOOL_SRC" ]; then
               echo "bannertool binary not found in archive" >&2
@@ -176,28 +166,21 @@ jobs:
             rm -rf bannertool.zip bannertool-bin
           fi
           bannertool -h | head -n 5 || true
-          echo "$BIN_DIR" >> "$GITHUB_PATH"
       - name: Build
         run: |
           set -e
-          export DEVKITPRO=/opt/devkitpro
-          export DEVKITARM=/opt/devkitpro/devkitARM
-          export PATH=/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin:$PATH
-          ls -R Fluxer_TriCord | head -n 100
           make cia -j"$(nproc)"
           if [ "${{ inputs.include_3dsx }}" = "true" ]; then
             make 3dsx -j"$(nproc)"
           fi
-          echo "=== artifacts ==="
-          find . -maxdepth 4 -type f \( -name '*.cia' -o -name '*.3dsx' -o -name '*.smdh' \) -print
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: TriCord-${{ steps.meta.outputs.timestamp }}
           path: |
-            Fluxer_TriCord/TriCord.cia
-            ${{ inputs.include_3dsx && 'Fluxer_TriCord/TriCord.3dsx' || '' }}
-            ${{ inputs.include_3dsx && 'Fluxer_TriCord/TriCord.smdh' || '' }}
+            TriCord.cia
+            ${{ inputs.include_3dsx && 'TriCord.3dsx' || '' }}
+            ${{ inputs.include_3dsx && 'TriCord.smdh' || '' }}
           if-no-files-found: error
       - name: Publish Release
         if: ${{ inputs.create_release }}
@@ -206,11 +189,9 @@ jobs:
           tag_name: build-${{ steps.meta.outputs.timestamp }}
           name: TriCord (${{ steps.meta.outputs.timestamp }})
           files: |
-            Fluxer_TriCord/TriCord.cia
-            ${{ inputs.include_3dsx && 'Fluxer_TriCord/TriCord.3dsx' || '' }}
-            ${{ inputs.include_3dsx && 'Fluxer_TriCord/TriCord.smdh' || '' }}
-          fail_on_unmatched_files: false
-          generate_release_notes: true
+            TriCord.cia
+            ${{ inputs.include_3dsx && 'TriCord.3dsx' || '' }}
+            ${{ inputs.include_3dsx && 'TriCord.smdh' || '' }}
       - name: Print QR Code in Step Summary
         if: ${{ inputs.create_release }}
         run: |
@@ -220,11 +201,9 @@ jobs:
           {
             echo "## 3DS FBI リモートインストール用 QRコード"
             echo ""
-            echo "FBIからこのQRコードを読み取ると、以下のCIAを直接ダウンロードできます。"
-            echo ""
             echo "URL: \`$CIA_URL\`"
             echo ""
             echo '```text'
-            qrencode -t UTF8 "$CIA_URL" || true
+            qrencode -t UTF8 "$CIA_URL"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
