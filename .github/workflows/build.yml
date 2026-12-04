@@ -118,11 +118,12 @@ jobs:
       - name: Cache makerom and bannertool
         id: cache-tools
         uses: actions/cache@v4
+        continue-on-error: true
         with:
-          path: bin
-          key: 3ds-tools-v3-${{ hashFiles('.github/workflows/build.yml') }}
+          path: ./bin
+          key: 3ds-tools-v5-${{ hashFiles('.github/workflows/build.yml') }}
           restore-keys: |
-            3ds-tools-v3-
+            3ds-tools-v5-
 
       - name: Setup makerom in current path
         run: |
@@ -155,20 +156,18 @@ jobs:
           if [ ! -x "$BIN_DIR/bannertool" ]; then
             echo "Downloading bannertool from ${{ env.BANNERTOOL_URL }}"
             curl -fsSL -o bannertool.zip "${{ env.BANNERTOOL_URL }}"
-            unzip -q -o bannertool.zip -d bannertool-src
-            SRC_DIR="$(find bannertool-src -maxdepth 2 -name "Makefile" -exec dirname {} \; | head -n 1)"
-            if [ -z "$SRC_DIR" ]; then
-              echo "Makefile not found in bannertool archive" >&2
+            unzip -o bannertool.zip -d bannertool-bin
+            if [ -f "bannertool-bin/linux-x86_64/bannertool" ]; then
+              BANNERTOOL_SRC="bannertool-bin/linux-x86_64/bannertool"
+            else
+              BANNERTOOL_SRC="$(find bannertool-bin -type f -name "bannertool" | head -n 1)"
+            fi
+            if [ -z "$BANNERTOOL_SRC" ]; then
+              echo "bannertool binary not found in archive" >&2
               exit 1
             fi
-            make -C "$SRC_DIR" -j"$(nproc)"
-            BANNERTOOL_BIN="$(find "$SRC_DIR" -type f -executable -name "bannertool*" | head -n 1)"
-            if [ -z "$BANNERTOOL_BIN" ]; then
-              echo "bannertool binary not found after build" >&2
-              exit 1
-            fi
-            install -m 755 "$BANNERTOOL_BIN" "$BIN_DIR/bannertool"
-            rm -rf bannertool.zip bannertool-src
+            install -m 755 "$BANNERTOOL_SRC" "$BIN_DIR/bannertool"
+            rm -rf bannertool.zip bannertool-bin
           fi
           bannertool -h | head -n 5 || true
 
